@@ -249,8 +249,20 @@ reordered or duplicated; the box skipped over none. A's own sends fell at most 3
 | first five minutes | 300000 | 0.01 | 0.02 | 0.02 | 0.04 | 4.83 |
 | last five minutes | 300000 | 0.01 | 0.02 | 0.02 | 0.03 | 0.86 |
 
-**Not tried yet:** an hour, two real machines, a sound card, and anything by ear.
+**Not tried by the sprint:** an hour, two real machines, a sound card, and anything by ear.
 
 **Elsewhere:** vkro's `cargo check` and `takeup` tests pass against this suite, its `Cargo.lock`
 put back as it was. Nothing is pushed.
+
+**Two machines, over Wi-Fi** (2026-12-05, Warren's run; Wi-Fi on the path, by his word, so not
+the wired run Pause 1 asks for). Noise at full scale, a lead of 100 ms, a minute. All 60000
+packets back and exact; none lost, late, reordered or duplicated; the box skipped over none.
+A's own sends fell at most 0.25 ms behind.
+
+| Round trip, ms | Packets | Least | Median | 99th | 99.9th | Greatest |
+|---|---|---|---|---|---|---|
+| whole run | 60000 | 1.57 | 3.25 | 10.82 | 19.61 | 44.92 |
+
+The least lead with nothing late was 44.93 ms, so 100 ms left 55 ms to spare. It says nothing
+yet of an hour, of a wired network, or of anything by ear. The wired run is for another day.
 
