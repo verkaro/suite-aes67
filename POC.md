@@ -99,6 +99,19 @@ B's restarting ends the run, said as such (`Lane` refuses a new SSRC).
 - The pairing is a line of our own in the session description, `a=a67-return-of:` with the
   source's address and session name. AES67 has nothing for it that Claude knows of.
 - Nothing new from a speaker unasked: monitoring happens only when Warren pipes it somewhere.
+- **Tests:** bind `127.0.0.1:0`, so parallel tests don't meet; keep the noise within
+  ±(2^23 − 1), so the null is exact; give the sender an unpaced way for tests. One over about
+  5 s waits for `FAMILY_SLOW` (see that CI sets it).
+- **An hour is 3.6 million packets:** hold memory bounded, send times in a ring by sequence
+  number and round trips counted in bins.
+- **Report files** are made with `OpenOptions::create_new`; `as-keep` is in the other suite.
+- **After a change to `a67-wire`,** run vkro's `takeup` tests too, then put its `Cargo.lock`
+  back.
+- **`pw-cat` is never tried against Warren's PipeWire:** a private instance with a scratch
+  `XDG_RUNTIME_DIR`, or the line is handed over marked untried.
+- **Two namespaces:** the research's `trial-results.md`, "What a client's PipeWire joins", has
+  seen it done. If it doesn't come easily, loopback is enough, and say so.
+- **When built:** install the binary (below), and offer Warren a grr lesson.
 
 ## Pause 1: Warren's runs
 
