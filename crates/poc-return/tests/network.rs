@@ -34,7 +34,6 @@ fn what_is_lost_and_what_is_late_are_silence_in_their_places_and_counted_apart()
     let mut p = plan(the_box.at, 600);
     let relay = Relay::start(
         the_box.at,
-        p.first,
         |k| k != LOST_OUT,
         |k| match k {
             k if LOST_BACK.contains(&k) => Fault::Drop,
@@ -71,8 +70,7 @@ fn what_is_lost_and_what_is_late_are_silence_in_their_places_and_counted_apart()
 fn a_return_with_one_bit_turned_is_found_and_its_frame_said() {
     let the_box = Box_::start(Process::Invert);
     let mut p = plan(the_box.at, 100);
-    let relay =
-        Relay::start(the_box.at, p.first, |_| true, |k| if k == 30 { Fault::Spoil } else { Fault::Pass });
+    let relay = Relay::start(the_box.at, |_| true, |k| if k == 30 { Fault::Spoil } else { Fault::Pass });
     p.to = relay.at;
     let (outcome, _) = run(&p, Source::noise(5, 0));
     let c = &outcome.counts;
@@ -105,7 +103,7 @@ fn with_no_box_there_everything_is_lost() {
     let nowhere = v4(&local()); // bound, and let go at once
     let mut p = plan(nowhere, 100);
     p.lead = Duration::from_millis(20);
-    let outcome = send(&p, Source::noise(1, 0), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let outcome = send(&p, Source::noise(1, 0), &AtomicBool::new(false), &mut |_| Ok(())).unwrap();
     assert_eq!(outcome.ended, Ended::Complete);
     assert_eq!((outcome.counts.sent, outcome.counts.returned, outcome.counts.lost()), (100, 0, 100));
 }
@@ -120,7 +118,7 @@ fn a_run_told_to_stop_sends_no_more() {
             thread::sleep(Duration::from_millis(200));
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        send(&p, Source::noise(1, 0), &stop, &mut |_| {}).unwrap()
+        send(&p, Source::noise(1, 0), &stop, &mut |_| Ok(())).unwrap()
     });
     assert_eq!(outcome.ended, Ended::Stopped);
     assert!(outcome.counts.sent < 5000);

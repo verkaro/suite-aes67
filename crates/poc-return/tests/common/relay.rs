@@ -1,9 +1,10 @@
 //! A relay between the sender and a box, on `127.0.0.1`, that does to chosen packets what a
-//! network might. Packets are chosen by their place in the run, from their timestamps.
+//! network might. Packets are chosen by their place in the run, from their timestamps, counted
+//! from the first to go out.
 
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -42,11 +43,10 @@ fn quick(socket: &UdpSocket) {
 }
 
 impl Relay {
-    /// A relay to the box at `to`, for a run whose first timestamp is `first`. `out` says whether
-    /// a packet on its way out gets there; `back` what happens to its return.
+    /// A relay to the box at `to`, for one run. `out` says whether a packet on its way out gets
+    /// there; `back` what happens to its return.
     pub fn start(
         to: SocketAddrV4,
-        first: u32,
         out: impl Fn(u64) -> bool + Send + 'static,
         back: impl Fn(u64) -> Fault + Send + 'static,
     ) -> Relay {
@@ -56,7 +56,9 @@ impl Relay {
         let at = v4(&front);
         let stop = Arc::new(AtomicBool::new(false));
         let sender: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+        let first: Arc<OnceLock<u32>> = Arc::default();
         let outward = {
+            let first = first.clone();
             let (front, rear) = (front.try_clone().unwrap(), rear.try_clone().unwrap());
             let (stop, sender) = (stop.clone(), sender.clone());
             thread::spawn(move || {
@@ -64,6 +66,7 @@ impl Relay {
                 while !stop.load(Ordering::SeqCst) {
                     if let Ok((n, from)) = front.recv_from(&mut buf) {
                         *sender.lock().unwrap() = Some(from);
+                        let first = *first.get_or_init(|| header(&buf[..n]).unwrap().timestamp);
                         if out(place(&buf[..n], first)) {
                             rear.send_to(&buf[..n], to).unwrap();
                         }
@@ -87,7 +90,7 @@ impl Relay {
                     };
                     if let Ok(n) = rear.recv(&mut buf) {
                         let mut packet = buf[..n].to_vec();
-                        let here = place(&packet, first);
+                        let here = place(&packet, *first.get().expect("something went out"));
                         match back(here) {
                             Fault::Pass => send(&packet),
                             Fault::Drop => {}

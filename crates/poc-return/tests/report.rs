@@ -16,7 +16,7 @@ use common::{Box_, run, scratch};
 
 fn said(plan: &Plan) -> String {
     let (outcome, _) = run(plan, Source::noise(1, 0));
-    render(&About { plan, source: "noise".into(), began: "today".into() }, &outcome)
+    render(&About { plan, source: "noise".into(), monitor: None, began: "today".into() }, &outcome)
 }
 
 fn plan(at: std::net::SocketAddrV4) -> Plan {
@@ -54,7 +54,7 @@ fn a_clean_run_passes_and_says_what_it_saw() {
 fn what_went_wrong_is_the_verdict() {
     let the_box = Box_::start(Process::Invert);
     let mut p = plan(the_box.at);
-    let relay = Relay::start(the_box.at, p.first, |k| k != 3, |_| Fault::Pass);
+    let relay = Relay::start(the_box.at, |k| k != 3, |_| Fault::Pass);
     p.to = relay.at;
     let text = said(&p);
     assert!(text.contains("NOT A PASS: 1 packets never came back"), "{text}");
@@ -63,7 +63,6 @@ fn what_went_wrong_is_the_verdict() {
 
     let late = Relay::start(
         the_box.at,
-        p.first,
         |_| true,
         |k| match k {
             3 => Fault::Delay(Duration::from_millis(600)),

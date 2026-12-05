@@ -1,7 +1,9 @@
 //! What the standard library doesn't offer: Linux's.
 
+use std::fs::File;
 use std::net::UdpSocket;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -54,6 +56,24 @@ pub fn room(socket: &UdpSocket) {
             std::mem::size_of_val(&room) as libc::socklen_t,
         );
     }
+}
+
+/// Standard output as a file with no buffer of its own, if it is a pipe or a socket: something
+/// that takes audio at its own pace. A pipe is made as small as one goes, so that little waits
+/// in it, and its size returned.
+pub fn output() -> Result<(File, Option<usize>), String> {
+    let said = |e: std::io::Error| format!("standard output: {e}");
+    let out = File::from(std::io::stdout().as_fd().try_clone_to_owned().map_err(said)?);
+    let kind = out.metadata().map_err(said)?.file_type();
+    if kind.is_socket() {
+        return Ok((out, None));
+    }
+    if !kind.is_fifo() {
+        return Err("monitoring writes audio at the pace it is taken: pipe it into a player".into());
+    }
+    // SAFETY: an integer set on a descriptor that is open here.
+    let size = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096 as libc::c_int) };
+    Ok((out, (size > 0).then_some(size as usize)))
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);

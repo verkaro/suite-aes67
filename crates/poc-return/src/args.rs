@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use a67_return::audio::Process;
-use a67_return::send::{Ended, Plan, send};
-use a67_return::source::Source;
+use a67_return::monitor::Monitor;
+use a67_return::send::{Ended, Pace, Plan, send};
+use a67_return::source::{QUIET, Source};
 use a67_return::{echo, report, sys};
 
 const HELP: &str = "\
@@ -18,10 +19,14 @@ a67-return: a return placed by its timestamps (a proof of concept, POC.md)
 
   a67-return send --to ADDR:PORT (--noise [--seed N] | --file PATH)
                   [--for TIME] [--lead TIME] [--expect invert|thru] [--reports DIR]
+                  [--monitor split|null]
       A: sends audio to the box and holds it against what comes back, until --for, the file's
       end or an interrupt. --lead is how long after sending a frame A plays its dry copy
       (100ms). --file is raw signed 24-bit little-endian stereo at 48 kHz. The report is
       printed, and kept in a new file in --reports (here).
+      --monitor writes raw s32 stereo at 48 kHz to standard output, which must be a pipe: its
+      reader sets the pace, and the report goes to standard error. split: dry left, return
+      right, both from the left channel. null: dry and return added. Noise is then -30 dBFS.
 
 Times: 100ms, 30s, 1m, 1h. Unicast IPv4 only, for a network you trust.";
 
@@ -29,7 +34,7 @@ Times: 100ms, 30s, 1m, 1h. Unicast IPv4 only, for a network you trust.";
 pub enum Command {
     Help,
     Box { listen: SocketAddrV4, process: Process },
-    Send { plan: Plan, source: Given, reports: PathBuf },
+    Send { plan: Plan, source: Given, reports: PathBuf, monitor: Option<Monitor> },
 }
 
 #[derive(Debug)]
@@ -132,7 +137,14 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command, String
                 _ => return Err("one source: --noise (with --seed, if wanted) or --file PATH".into()),
             };
             let reports = o.value("--reports")?.map_or_else(|| ".".into(), PathBuf::from);
-            Command::Send { plan, source, reports }
+            let monitor = match o.value("--monitor")? {
+                None => None,
+                Some(v) => Some(Monitor::named(&v).ok_or(format!("--monitor is split or null, not {v}"))?),
+            };
+            if monitor.is_some() {
+                plan.pace = Pace::Output;
+            }
+            Command::Send { plan, source, reports, monitor }
         }
         _ => return Err(format!("{name}: not a command (a67-return --help)")),
     };
@@ -151,24 +163,43 @@ impl Command {
                 eprintln!("box: listening on {at}, process {}", process.name());
                 echo::serve(&socket, process, stop, &mut |line| eprintln!("box: {line}"))?;
             }
-            Command::Send { plan, source, reports } => run_send(&plan, source, &reports)?,
+            Command::Send { plan, source, reports, monitor } => run_send(&plan, source, &reports, monitor)?,
         }
         Ok(())
     }
 }
 
-fn run_send(plan: &Plan, source: Given, reports: &Path) -> Result<(), String> {
+fn run_send(plan: &Plan, source: Given, reports: &Path, monitor: Option<Monitor>) -> Result<(), String> {
     let (source, played) = match source {
+        // What may be heard is quiet.
+        Given::Noise { seed } if monitor.is_some() => {
+            (Source::noise(seed, QUIET), format!("noise, seed {seed}, -30 dBFS"))
+        }
         Given::Noise { seed } => (Source::noise(seed, 0), format!("noise, seed {seed}, full scale")),
         Given::File(path) => (Source::file(&path)?, format!("the file {}", path.display())),
     };
+    let mut out = match monitor {
+        Some(monitor) => Some((monitor, sys::output()?)),
+        None => None,
+    };
     // Taken now, so that a run isn't made and then found to have nowhere to be kept.
     let (path, mut file) = report::new_file(reports)?;
-    let about = report::About { plan, source: played, began: sys::date() };
+    let about = report::About { plan, source: played, monitor, began: sys::date() };
     eprintln!("sending to {}; interrupt to end early. The report will be {}", plan.to, path.display());
-    let outcome = send(plan, source, sys::on_interrupt(), &mut |_| {})?;
+    if let Some((_, (_, Some(size)))) = &out {
+        eprintln!("the pipe holds {size} bytes");
+    }
+    let outcome = send(plan, source, sys::on_interrupt(), &mut |given| match &mut out {
+        Some((monitor, (out, _))) => monitor.write(out, given),
+        None => Ok(()),
+    })?;
     let text = report::render(&about, &outcome);
-    print!("{text}");
+    // Standard output is the audio's, when there is any.
+    if monitor.is_some() {
+        eprint!("{text}");
+    } else {
+        print!("{text}");
+    }
     file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     match outcome.ended {
         Ended::Restarted(why) => Err(why),

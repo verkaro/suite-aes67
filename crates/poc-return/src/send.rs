@@ -29,6 +29,11 @@ const PATIENCE: Duration = Duration::from_secs(2);
 pub enum Pace {
     /// Its monotonic clock: a packet every millisecond, its time the lead after it was sent.
     Clock,
+    /// Whatever hears it: A reads ahead by the lead, and each time heard, as fast as it is
+    /// taken, lets one more packet go. So a sound card it is piped into leads, and nothing
+    /// drifts against it. The lead is kept in the source's frames, and must cover a chunk of the
+    /// player's as well as the round trip.
+    Output,
     /// Nothing: as fast as the returns come back, each packet's time when its return is in. For
     /// tests; no lead is measured.
     Unpaced,
@@ -69,6 +74,8 @@ pub enum Ended {
     /// It was as long as asked, or its source ran out.
     Complete,
     Stopped,
+    /// Whatever heard the run took no more, and why.
+    Closed(String),
     /// B started again (or its timestamps jumped).
     Restarted(String),
 }
@@ -184,13 +191,16 @@ fn receive(socket: &UdpSocket, shared: &Shared, lead: Option<Duration>) {
     }
 }
 
+/// What a run hands each packet's time to. An error ends the run.
+pub type Hear<'a> = dyn FnMut(&Given) -> std::io::Result<()> + 'a;
+
+/// Packets of read-ahead that make up a lead.
+pub fn ahead(lead: Duration) -> u64 {
+    (lead.as_nanos().div_ceil(PACKET.as_nanos()) as u64).max(1)
+}
+
 /// Runs A until its length, its source's end or `stop`, handing each packet's time to `hear`.
-pub fn send(
-    plan: &Plan,
-    source: Source,
-    stop: &AtomicBool,
-    hear: &mut dyn FnMut(&Given),
-) -> Result<Outcome, String> {
+pub fn send(plan: &Plan, source: Source, stop: &AtomicBool, hear: &mut Hear) -> Result<Outcome, String> {
     if plan.lead > LONGEST_LEAD {
         return Err(format!("a lead of more than {} s isn't kept", LONGEST_LEAD.as_secs()));
     }
@@ -227,18 +237,29 @@ pub fn send(
             behind: Duration::ZERO,
         };
         let began = Instant::now();
+        let mut closed = None;
+        let mut heard = |g: &Given| {
+            if closed.is_none() {
+                closed = hear(g).err().map(|e| e.to_string());
+            }
+            closed.is_none()
+        };
         let paced = match plan.pace {
-            Pace::Clock => by_clock(&mut sending, plan.lead, stop, hear),
-            Pace::Unpaced => unpaced(&mut sending, stop, hear),
+            Pace::Clock => by_clock(&mut sending, plan.lead, stop, &mut heard),
+            Pace::Output => by_output(&mut sending, plan.lead, stop, &mut heard),
+            Pace::Unpaced => unpaced(&mut sending, stop, &mut heard),
         };
         shared.over.store(true, Ordering::SeqCst);
         paced?;
         let mut state = shared.state();
-        state.given.drain(..).for_each(|g| hear(&g));
-        let ended = match state.restarted.take() {
-            Some(why) => Ended::Restarted(why),
-            None if stop.load(Ordering::SeqCst) => Ended::Stopped,
-            None => Ended::Complete,
+        for g in state.given.drain(..) {
+            heard(&g);
+        }
+        let ended = match (state.restarted.take(), closed) {
+            (Some(why), _) => Ended::Restarted(why),
+            _ if stop.load(Ordering::SeqCst) => Ended::Stopped,
+            (None, Some(why)) => Ended::Closed(why),
+            (None, None) => Ended::Complete,
         };
         let (counts, figures) = (state.run.counts().clone(), state.run.figures());
         drop(state);
@@ -254,11 +275,14 @@ pub fn send(
     })
 }
 
+/// Hands on a packet's time; `false` once no more are taken.
+type Heard<'a> = dyn FnMut(&Given) -> bool + 'a;
+
 fn by_clock(
     sending: &mut Sending,
     lead: Duration,
     stop: &AtomicBool,
-    hear: &mut dyn FnMut(&Given),
+    heard: &mut Heard,
 ) -> Result<(), String> {
     let shared = sending.shared;
     let start = Instant::now();
@@ -284,8 +308,9 @@ fn by_clock(
             (state.run.counts().sent, state.run.counts().given, state.run.counts().returned);
         let restarted = state.restarted.is_some();
         drop(state);
-        given.drain(..).for_each(|g| hear(&g));
-        if restarted {
+        // Once one isn't taken, none after it is.
+        let closed = given.drain(..).any(|g| !heard(&g));
+        if restarted || closed {
             return Ok(());
         }
         if !more && passed == sent {
@@ -297,7 +322,47 @@ fn by_clock(
     }
 }
 
-fn unpaced(sending: &mut Sending, stop: &AtomicBool, hear: &mut dyn FnMut(&Given)) -> Result<(), String> {
+/// The pace of whatever hears: it is handed a time, and when it has taken it, one more packet
+/// goes.
+fn by_output(
+    sending: &mut Sending,
+    lead: Duration,
+    stop: &AtomicBool,
+    heard: &mut Heard,
+) -> Result<(), String> {
+    let shared = sending.shared;
+    let ahead = ahead(lead);
+    let start = Instant::now();
+    let mut more = true;
+    // The lead, read ahead at the pace it will be heard at.
+    for tick in 0..ahead as u32 {
+        sys::sleep_until(start + PACKET * tick);
+        more = more && !stop.load(Ordering::SeqCst) && sending.next()?;
+    }
+    sys::sleep_until(start + PACKET * ahead as u32);
+    while !stop.load(Ordering::SeqCst) {
+        let mut state = shared.state();
+        if state.restarted.is_some() {
+            return Ok(());
+        }
+        let given = state.run.give(Instant::now());
+        drop(state);
+        let Some(given) = given else { break };
+        if !heard(&given) {
+            break;
+        }
+        more = more && !stop.load(Ordering::SeqCst) && sending.next()?;
+    }
+    // What is still on its way for the frames already heard.
+    let since = Instant::now();
+    while since.elapsed() < GRACE && shared.state().run.counts().lost() > 0 {
+        thread::sleep(PACKET);
+    }
+    thread::sleep(LINGER);
+    Ok(())
+}
+
+fn unpaced(sending: &mut Sending, stop: &AtomicBool, heard: &mut Heard) -> Result<(), String> {
     let shared = sending.shared;
     let mut more = true;
     loop {
@@ -314,7 +379,9 @@ fn unpaced(sending: &mut Sending, stop: &AtomicBool, hear: &mut dyn FnMut(&Given
                 .expect("a thread of the run panicked");
             let g = state.run.give(Instant::now());
             drop(state);
-            g.iter().for_each(&mut *hear);
+            if g.is_some_and(|g| !heard(&g)) {
+                break;
+            }
         }
     }
     thread::sleep(LINGER);

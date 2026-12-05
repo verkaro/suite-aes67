@@ -4,10 +4,12 @@
 //! - [`echo`]: B, `a67-return box`.
 //! - [`send`]: A, `a67-return send`, over [`run`], which keeps A's account with no socket in it.
 //! - [`audio`] and [`source`]: the one format, B's process, and what A plays.
+//! - [`monitor`]: what is heard of a run, written to a pipe.
 //! - [`stats`] and [`report`]: the round trips, and what a run saw.
 
 pub mod audio;
 pub mod echo;
+pub mod monitor;
 pub mod report;
 pub mod run;
 pub mod send;

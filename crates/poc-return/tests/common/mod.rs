@@ -63,7 +63,11 @@ impl Drop for Box_ {
 /// A run to its end, and every packet's time as it was heard.
 pub fn run(plan: &Plan, source: Source) -> (Outcome, Vec<Given>) {
     let mut heard = Vec::new();
-    let outcome = send(plan, source, &AtomicBool::new(false), &mut |g| heard.push(g.clone())).unwrap();
+    let outcome = send(plan, source, &AtomicBool::new(false), &mut |g| {
+        heard.push(g.clone());
+        Ok(())
+    })
+    .unwrap();
     (outcome, heard)
 }
 

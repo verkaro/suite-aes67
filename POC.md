@@ -172,7 +172,7 @@ network only, and bound to the address given.
 
 ## What was seen
 
-**2026-12-04, the sprint.** Steps 1 to 4 built and passing.
+**2026-12-04, the sprint.** Steps 1 to 5 built and passing.
 
 **The measuring run** (step 4), release build, noise at full scale, a lead of 100 ms, a minute
 each, on one machine (Linux 6.12, a PREEMPT_RT kernel; no realtime priority asked for). Round
@@ -186,3 +186,16 @@ trips in ms:
 Neither says anything of a real network: no wire, no network card, no switch. The greatest on
 loopback was one trip; why isn't known. A's own sends fell at most 1.0 and 3.2 ms behind its
 clock.
+
+**Monitoring through `pw-cat`** (step 5; PipeWire 1.4.2), tried only against a private instance:
+its own user, network and mount namespaces, `/dev/snd` hidden, WirePlumber's policy profile, a
+null sink. Noise, `--monitor split`, a lead of 100 ms, 10 s, into
+`pw-cat --playback --raw --rate 48000 --channels 2 --format s32 --latency 20ms -` (with
+`--target` the null sink), the sink's monitor recorded:
+
+- 479232 of the 480000 frames recorded, as one run: left the noise sent, sample for sample, right
+  its exact inverse. The first 512 frames and the last 256 weren't in the recording; whether
+  `pw-cat`, the sink or the recording dropped them isn't known.
+- 10000 packets back, none lost or late; **least time to spare 61.7 ms**, so the player's chunks
+  and the pipe took about 38 ms of the lead. The pipe held 4096 bytes.
+- **Not seen:** a sound card, its clock leading, or anything heard.

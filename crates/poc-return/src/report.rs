@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::audio::{FRAMES, PACKET, Process};
-use crate::send::{Ended, Outcome, Pace, Plan};
+use crate::monitor::Monitor;
+use crate::send::{Ended, Outcome, Pace, Plan, ahead};
 use crate::stats::Spread;
 
 /// What is said of the run that its outcome doesn't hold.
@@ -15,6 +16,8 @@ pub struct About<'a> {
     pub plan: &'a Plan,
     /// What A played.
     pub source: String,
+    /// What was monitored, if it was.
+    pub monitor: Option<Monitor>,
     /// When it began, as read.
     pub began: String,
 }
@@ -45,9 +48,14 @@ fn row(text: &mut String, name: &str, spread: Option<Spread>) {
 }
 
 /// The least lead that would have had nothing late, in nanoseconds: the lead used, less the
-/// least time any return had to spare.
+/// least time any return had to spare. Paced by an output, its chunks are in it, and it holds
+/// as far as they stay as they were.
 pub fn least_lead(plan: &Plan, o: &Outcome) -> Option<i64> {
-    o.figures.least_spare.map(|spare| (plan.lead.as_nanos() as i64 - spare).max(0))
+    let lead = match plan.pace {
+        Pace::Output => ahead(plan.lead) as i64 * PACKET.as_nanos() as i64,
+        _ => plan.lead.as_nanos() as i64,
+    };
+    o.figures.least_spare.map(|spare| (lead - spare).max(0))
 }
 
 /// The run in plain words.
@@ -109,25 +117,31 @@ pub fn verdict(about: &About, o: &Outcome) -> String {
 pub fn render(about: &About, o: &Outcome) -> String {
     let (plan, c) = (about.plan, &o.counts);
     let mut t = String::new();
-    let pace = match plan.pace {
-        Pace::Clock => "this machine's monotonic clock",
-        Pace::Unpaced => "none",
+    let pace = match (plan.pace, about.monitor) {
+        (Pace::Clock, _) => "this machine's monotonic clock".into(),
+        (Pace::Output, Some(m)) => format!("the output's backpressure (monitoring, {})", m.name()),
+        (Pace::Output, None) => "the output's backpressure".into(),
+        (Pace::Unpaced, _) => "none".into(),
     };
     let expected = match plan.expect {
         Process::Invert => "the inverse of what was sent",
         Process::Thru => "what was sent",
     };
     let ended = match &o.ended {
-        Ended::Complete => "its length or its source reached",
-        Ended::Stopped => "stopped",
-        Ended::Restarted(_) => "the box started again",
+        Ended::Complete => "its length or its source reached".to_string(),
+        Ended::Stopped => "stopped".into(),
+        Ended::Restarted(_) => "the box started again".into(),
+        Ended::Closed(why) => format!("the output took no more ({why})"),
     };
     let frames = |packets: u64| packets * FRAMES as u64;
     let _ = writeln!(t, "a67-return: a run, begun {}", about.began);
     let _ = writeln!(t, "to: {}, 48 kHz L24, 2 channels, {FRAMES}-frame packets", plan.to);
     let _ = writeln!(t, "source: {}", about.source);
     let _ = writeln!(t, "pace: {pace}");
-    let _ = writeln!(t, "lead: {} ms", ms(plan.lead));
+    let _ = match plan.pace {
+        Pace::Output => writeln!(t, "lead: {} ms, read ahead as {} packets", ms(plan.lead), ahead(plan.lead)),
+        _ => writeln!(t, "lead: {} ms", ms(plan.lead)),
+    };
     let _ = writeln!(t, "ran: {:.1} s; ended: {ended}", o.ran.as_secs_f64());
     let _ = writeln!(t);
     let _ = writeln!(t, "frames sent:       {} ({} packets)", frames(c.sent), c.sent);
