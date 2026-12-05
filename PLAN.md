@@ -13,7 +13,7 @@ group joined, and one stream's samples put in place by timestamp.
 
 | What | In vkro | Needs | Stays in vkro | Who else would use it |
 |---|---|---|---|---|
-| **A round trip through a loop,** to a fraction of a frame: noise bursts made, and each input searched for each by FFT (`fft`, `spectrum`, `find_burst`, `bursts`, `sample`, `rep_len`, `duration`, `analyse`, `Input`, `Path`); 4 tests | `crates/capstan/src/measure.rs` | `std` | the check's log and when one is due, which read the machine (`When`, `log_line`, `summary`, `due`, `engine`, `usb`) | anything that sends audio out and takes it back; Dexter, whose code it came from |
+| **A round trip through a loop,** to a fraction of a frame: noise bursts made, and each input searched for each by FFT (`fft`, `spectrum`, `find_burst`, `bursts`, `sample`, `rep_len`, `duration`, `rms`, `db`, `analyse`, `Input`, `Path`); 4 tests | `crates/capstan/src/measure.rs` | `std` | the check's log and when one is due, which read the machine (`When`, `log_line`, `summary`, `due`, `engine`, `usb`) | anything that sends audio out and takes it back; Dexter, whose code it came from |
 | **How far one signal is after another,** window by window over a long recording, and whether that holds (`Samples`, `measure`, `constant`, and their `corr` and `best`); 4 tests | `crates/takeup/src/measure.rs` | `std` | reading a take's files, printing, and the gap finder, which notches one test tone | a latency balancer's trim per source |
 | **Streams chosen from what's announced:** by session name, from one server of several, refused with why when the format or channels aren't what's wanted (`choose`); 3 tests | `crates/takeup/src/probe.rs` | `a67-wire` | which sessions are wanted, and the wording that names a command's option; the refusal would become a type | any receiver |
 | **A received stream's ports found** in a PipeWire graph by session name, a sender's `monitor_` ports left out (`stream`); tested | `crates/capstan/src/listen.rs` | `std` | what to listen to, and the sound card's side, which shares two small helpers with it | any client that links what it receives |
@@ -60,8 +60,11 @@ the clock a description names; RTCP; any encoding but `L24`; IPv6.
   `suite-audio-libs`? Dexter's use of the round trip argues for the latter; the balancer for
   here.
 - **Two correlators.** The round trip searches by FFT for a known burst; the offset tracker
-  correlates windows of any two signals. The family keeps one of each thing: make them one, or
-  say why they're two?
+  correlates windows of any two signals. With both moved there would also be two `db`s with
+  different floors (the round trip's stops at -200, the tracker's goes to -inf; vkro's `dbfs` is
+  a third), and two `MATCH`es meaning different things (0.3 for a burst, 0.5 for a window, the
+  latter in `takeup`'s file). The family keeps one of each thing: make them one, or say why
+  they're two?
 - **A suite that depends on a suite:** may this one use `suite-audio-libs` (`as-wav`)? None of
   the family's suites does that yet.
 - **Dexter** would take a moved round trip in its own session, by a handoff.
