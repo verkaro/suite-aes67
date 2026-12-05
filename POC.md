@@ -346,3 +346,8 @@ last small change to the box, which now opens both ports before it says it is li
 after the first one from after it, would have ended the run at the next packet.
 
 **Not tried:** patching between two real machines, or by ear.
+
+**Pushed, and the program stays here** (Warren, 2026-12-05), before the patching run: asked
+whether this suite was the place for it, Claude recommended a repository of its own, so that the
+public history would never carry it, at the cost of more work. Warren: "if its less work and
+reasonable push it." So `crates/poc-return` stays, still not for pinning.

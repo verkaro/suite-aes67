@@ -1,9 +1,9 @@
 # Plan: what vkro could still contribute
 
 **Next (Warren, 2026-12-04): a proof of concept, `POC.md`** — a return placed by its
-timestamps between two machines, as a sprint. All seven steps built, 2026-12-05; **at Pause 2,
-Warren's patching run, and whether to push**. Of Pause 1's runs, a wired one and an hour are
-still to be made. `POC.md` says where it stands. What follows is apart from it.
+timestamps between two machines, as a sprint. All seven steps built and pushed, 2026-12-05.
+**Still Warren's:** Pause 2's patching run, and of Pause 1's runs a wired one and an hour.
+`POC.md` says where it stands. What follows is apart from it.
 
 Written 2026-12-04, at Warren's asking, from vkro's code at `b954f15`. **All of it is optional,
 and nothing here is decided.** vkro is a private tool of the family; its paths are given as
