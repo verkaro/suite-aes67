@@ -1,0 +1,157 @@
+# A proof of concept: a return placed by its timestamps, between two machines
+
+Written 2026-12-04 by the family's session, at Warren's asking. **Nothing here is built or
+tried.** What is said of the network is expectation until a run says otherwise.
+
+> "I'd ask for a POC that can be run between two networked machines, as we alread know the IR
+> latency is not an issue. A sprint therefore is in order with pauses only at steps that are
+> committed and not pushed." (Warren, 2026-12-04)
+
+## The idea under test
+
+Machine **A** plays audio from its disc and sends it to machine **B**. B processes it and sends
+it back, **each packet carrying the RTP timestamp of the packet it came from**. A, reading
+ahead, holds its own dry playback to those timestamps, so dry and return are heard live and in
+sync, to the sample.
+
+B has no sound card and no clock of its own: arriving packets are all that move it. So A is the
+only clock, nothing is resampled, and no PTP is needed. A live microphone is another subject: it
+can't be read ahead.
+
+## What a pass means, and what it doesn't
+
+- **By construction:** a return that arrives is in its right place, since it carries the place.
+- **To be learnt:** that the audio comes back bit for bit; what is lost, late or out of order on
+  a real network; **how far ahead A must read**; that none of it creeps over an hour.
+- **Not tested:** AES67 conformance, PTP, multicast and the switch, PipeWire's RTP modules, other
+  makers' gear, a live input, reverb.
+
+**No convolution** (Warren, 2026-12-04: the IR's latency is known not to be an issue). B's
+process is polarity inversion, so dry and return added together are silence.
+
+## The sprint
+
+Run the steps in order without stopping. **Each ends in a commit once `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings` and `cargo test` pass. Nothing is pushed until Warren
+says** (this repository is public). Pause only at the two places marked, each after a commit.
+(That is Claude's reading of Warren's "pauses only at steps that are committed and not pushed".)
+
+| Step | Build | Passes when |
+|---|---|---|
+| 1 | A new crate `a67-send`: a 24-bit sample encoded, RTP packets made from frames with a timestamp the caller gives | every one of the 2^24 values comes back through `a67-wire`'s `l24`; packets read back by `header` and `Lane`, across a timestamp wrap |
+| 2 | The proof's program, `crates/poc-return` (`publish = false`), binary `a67-return`: `box` and `send` | over `127.0.0.1`, synthetic noise comes back, each frame the inverse of what was sent, at its place |
+| 3 | Loss, reordering, duplicates and lateness | through a test relay that does each: missing frames are silence in the right places, counted apart as lost and late |
+| 4 | The measuring run and its report | the report below, from a run on loopback and one across two network namespaces if the machine allows them unprivileged (say so if not) |
+| 5 | Live monitoring, written to standard output | tests read it through a pipe, in bursts and slowly: in `null`, silence but for frames counted lost or late |
+| 6 | Pairing: A announces its source, B its return, naming the source | `a67-return list` shows which return is whose, from `a67-wire`'s `announcement` |
+| **Pause 1** | Warren's two-machine runs, and his answer to the patchbay question | |
+| 7 | Patching: B told which source to take, while running | below |
+| **Pause 2** | Warren's patching run; what was learnt written here; push or not | |
+
+## The program
+
+- **Unicast, by address.** `box --listen ADDR:PORT` returns each packet to the address and port
+  it came from. `send --to ADDR:PORT` receives on the socket it sends from. No default group, and
+  nothing multicast in this proof.
+- **Format:** 48 kHz, L24, 2 channels, 1 ms packets (48 frames). B keeps the timestamp and uses
+  its own SSRC and sequence numbers.
+- **B** echoes at once: inversion has no state, so it waits to reorder nothing. `--process
+  invert` (the default) or `thru`. Inversion saturates at the one value with no opposite
+  (-8388608); the comparison expects that, and `null` may show one step there.
+- **A's source:** `--noise` (seeded, repeatable) or `--file` of raw signed 24-bit little-endian
+  stereo at 48 kHz. Reading WAV is left out so the proof needs nothing from another suite.
+- **A's pace.** Measuring: its monotonic clock, by absolute sleeps. Monitoring: **the output's
+  backpressure**, so that the sound card it is piped into leads and nothing drifts against it.
+- **The lead,** `--lead`, is how long after sending a frame A plays its dry copy. A return that
+  isn't there by then is silence in the monitor, and counted late.
+- **Monitoring** writes raw `s32` stereo to standard output, `--monitor split` (dry left, return
+  right, both from the file's left channel) or `null` (dry plus return). The program opens no
+  sound card.
+- **Bursts.** A player takes audio in chunks, so A's loop runs in bursts and the lead must cover
+  a chunk as well as the round trip. Keep the pipe small, and report the least time to spare.
+
+## The report
+
+Written to a new file, numbered on, never over another, and printed:
+
+- frames sent and returned; **whether every returned frame is exactly the expected one**
+- packets lost, late at this lead, reordered, duplicated
+- round trip per packet, on A's clock alone: least, median, 99th, 99.9th, greatest, and the same
+  for the first and last five minutes of a long run
+- **the least lead that would have had nothing late**
+- a verdict in plain words
+
+B's restarting ends the run, said as such (`Lane` refuses a new SSRC).
+
+## Rules that bite here
+
+- This suite's `CLAUDE.md`: public; **no host name, studio address or machine's name** anywhere;
+  documentation addresses (RFC 5737) in docs, `127.0.0.1` in tests.
+- **Only add to `a67-wire`.** A tool is pinned to it and patched to this folder. `Lane` will
+  likely want a `Clock` begun at a known timestamp (the first return may be lost), and giving out
+  up to a place at a deadline, without its tenth-of-a-second wait. Existing behaviour stays.
+- Every interface change gets its `CHANGES.md` line in the same commit; `README.md`'s table gets
+  the new crate.
+- The suite holds shared code only. `crates/poc-return` is the exception while this runs: no tool
+  pins it, and where it goes after is Warren's.
+- **No announcement to 239.255.255.255:9875:** a machine's PipeWire listening there may make a
+  receiver of it. Step 6 announces by unicast to an address and port given on the command line.
+- The pairing is a line of our own in the session description, `a=a67-return-of:` with the
+  source's address and session name. AES67 has nothing for it that Claude knows of.
+- Nothing new from a speaker unasked: monitoring happens only when Warren pipes it somewhere.
+
+## Pause 1: Warren's runs
+
+Two wired machines, neither of them recording at the time. Build with `cargo build --release`.
+The sprint's session doesn't push, so the second machine gets the binary by copy (`scp` to its
+`~/.local/bin`); on this one, `cargo install --locked --path crates/poc-return --root ~/.local`.
+Hand him the commands exactly, as built; these are their shape.
+
+On B:
+
+```sh
+a67-return box --listen 192.0.2.2:5104
+```
+
+On A, a minute, then an hour:
+
+```sh
+a67-return send --to 192.0.2.2:5104 --noise --for 1m --lead 100ms
+```
+
+Then, if he chooses to listen, with a file of his own converted into a new one:
+
+```sh
+sox in.wav -t raw -r 48000 -c 2 -e signed-integer -b 24 -L source.s24
+```
+
+```sh
+a67-return send --to 192.0.2.2:5104 --file source.s24 --lead 100ms --monitor split | pw-cat --playback --raw --rate 48000 --channels 2 --format s32 --latency 20ms -
+```
+
+The last line is from `pw-cat`'s help, never run: check how it takes raw audio from a pipe
+without making a sound (for instance into a scratch PipeWire) before handing it over. A firewall
+on either machine would need the port open.
+
+**What to look for:** every returned frame exact; lost and late; the least lead; the first and
+last five minutes alike. By ear, in `split`, the two sides together; in `null`, silence.
+
+**The patchbay question to ask him then:** step 7 follows the servers' contract, a change naming
+the version it began from. The family's code for it, `as-serve`, is in `suite-audio-libs`, and a
+suite depending on a suite is open (`PLAN.md`). Use it, or a few lines of the proof's own?
+Claude would write its own for the proof.
+
+## Step 7: patching
+
+Two sources running from A. B is told which one to take, over a control port given on the
+command line, with no restart. A change names the version it began from; a stale one is refused,
+nothing changed, with who changed it, when, and what is taken now. The return is a new SSRC at
+each change, and its announcement says whose it is. Passes when, on loopback: the switch happens,
+the source not taken gets nothing back, and a stale change is refused. The port is for a trusted
+network only, and bound to the address given.
+
+## When it's done
+
+- Write what was seen here, dated, as seen.
+- `cargo check` in vkro (patched to this folder), and put its `Cargo.lock` back as it was.
+- Before any push: Warren's word.
