@@ -1,13 +1,14 @@
 //! The command line.
 
+use std::io::Write;
 use std::net::{SocketAddrV4, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use a67_return::audio::{FRAMES, Process};
+use a67_return::audio::Process;
 use a67_return::send::{Ended, Plan, send};
 use a67_return::source::Source;
-use a67_return::{echo, sys};
+use a67_return::{echo, report, sys};
 
 const HELP: &str = "\
 a67-return: a return placed by its timestamps (a proof of concept, POC.md)
@@ -16,10 +17,11 @@ a67-return: a return placed by its timestamps (a proof of concept, POC.md)
       B: sends each packet back to where it came from, at its own timestamp, until interrupted.
 
   a67-return send --to ADDR:PORT (--noise [--seed N] | --file PATH)
-                  [--for TIME] [--lead TIME] [--expect invert|thru]
-      A: sends audio to the box and holds it against what comes back. --lead is how long after
-      sending a frame A plays its dry copy (100ms). --file is raw signed 24-bit little-endian
-      stereo at 48 kHz.
+                  [--for TIME] [--lead TIME] [--expect invert|thru] [--reports DIR]
+      A: sends audio to the box and holds it against what comes back, until --for, the file's
+      end or an interrupt. --lead is how long after sending a frame A plays its dry copy
+      (100ms). --file is raw signed 24-bit little-endian stereo at 48 kHz. The report is
+      printed, and kept in a new file in --reports (here).
 
 Times: 100ms, 30s, 1m, 1h. Unicast IPv4 only, for a network you trust.";
 
@@ -27,7 +29,7 @@ Times: 100ms, 30s, 1m, 1h. Unicast IPv4 only, for a network you trust.";
 pub enum Command {
     Help,
     Box { listen: SocketAddrV4, process: Process },
-    Send { plan: Plan, source: Given },
+    Send { plan: Plan, source: Given, reports: PathBuf },
 }
 
 #[derive(Debug)]
@@ -129,7 +131,8 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command, String
                 (false, Some(path)) if seed.is_none() => Given::File(path.into()),
                 _ => return Err("one source: --noise (with --seed, if wanted) or --file PATH".into()),
             };
-            Command::Send { plan, source }
+            let reports = o.value("--reports")?.map_or_else(|| ".".into(), PathBuf::from);
+            Command::Send { plan, source, reports }
         }
         _ => return Err(format!("{name}: not a command (a67-return --help)")),
     };
@@ -148,22 +151,28 @@ impl Command {
                 eprintln!("box: listening on {at}, process {}", process.name());
                 echo::serve(&socket, process, stop, &mut |line| eprintln!("box: {line}"))?;
             }
-            Command::Send { plan, source } => {
-                let source = match source {
-                    Given::Noise { seed } => Source::noise(seed, 0),
-                    Given::File(path) => Source::file(&path)?,
-                };
-                let outcome = send(&plan, source, sys::on_interrupt(), &mut |_| {})?;
-                let c = &outcome.counts;
-                println!("frames sent: {}", c.sent * FRAMES as u64);
-                println!("frames returned: {}", c.returned * FRAMES as u64);
-                println!("returns not as expected: {}", c.wrong);
-                if let Ended::Restarted(why) = outcome.ended {
-                    return Err(why);
-                }
-            }
+            Command::Send { plan, source, reports } => run_send(&plan, source, &reports)?,
         }
         Ok(())
+    }
+}
+
+fn run_send(plan: &Plan, source: Given, reports: &Path) -> Result<(), String> {
+    let (source, played) = match source {
+        Given::Noise { seed } => (Source::noise(seed, 0), format!("noise, seed {seed}, full scale")),
+        Given::File(path) => (Source::file(&path)?, format!("the file {}", path.display())),
+    };
+    // Taken now, so that a run isn't made and then found to have nowhere to be kept.
+    let (path, mut file) = report::new_file(reports)?;
+    let about = report::About { plan, source: played, began: sys::date() };
+    eprintln!("sending to {}; interrupt to end early. The report will be {}", plan.to, path.display());
+    let outcome = send(plan, source, sys::on_interrupt(), &mut |_| {})?;
+    let text = report::render(&about, &outcome);
+    print!("{text}");
+    file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    match outcome.ended {
+        Ended::Restarted(why) => Err(why),
+        _ => Ok(()),
     }
 }
 
@@ -190,7 +199,7 @@ mod tests {
     fn the_commands_of_the_proof_are_read() {
         let Ok(Command::Box { listen, process }) = parse("box --listen 192.0.2.2:5104") else { panic!() };
         assert_eq!((listen.to_string().as_str(), process), ("192.0.2.2:5104", Process::Invert));
-        let Ok(Command::Send { plan, source: Given::Noise { seed: 1 } }) =
+        let Ok(Command::Send { plan, source: Given::Noise { seed: 1 }, .. }) =
             parse("send --to 192.0.2.2:5104 --noise --for 1m --lead 100ms")
         else {
             panic!()

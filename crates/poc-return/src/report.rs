@@ -1,0 +1,229 @@
+//! What a run saw, said in words, and kept in a new file.
+
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::audio::{FRAMES, PACKET, Process};
+use crate::send::{Ended, Outcome, Pace, Plan};
+use crate::stats::Spread;
+
+/// What is said of the run that its outcome doesn't hold.
+pub struct About<'a> {
+    pub plan: &'a Plan,
+    /// What A played.
+    pub source: String,
+    /// When it began, as read.
+    pub began: String,
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.2}", d.as_secs_f64() * 1000.0)
+}
+
+/// Rounded up, so that a lead said to be enough is.
+fn ms_up(nanos: i64) -> String {
+    format!("{:.2}", (nanos as f64 / 10_000.0).ceil() / 100.0)
+}
+
+fn row(text: &mut String, name: &str, spread: Option<Spread>) {
+    let _ = match spread {
+        Some(s) => writeln!(
+            text,
+            "  {name:<20}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}",
+            s.count,
+            ms(s.least),
+            ms(s.median),
+            ms(s.p99),
+            ms(s.p999),
+            ms(s.greatest)
+        ),
+        None => writeln!(text, "  {name:<20}{:>10}", 0),
+    };
+}
+
+/// The least lead that would have had nothing late, in nanoseconds: the lead used, less the
+/// least time any return had to spare.
+pub fn least_lead(plan: &Plan, o: &Outcome) -> Option<i64> {
+    o.figures.least_spare.map(|spare| (plan.lead.as_nanos() as i64 - spare).max(0))
+}
+
+/// The run in plain words.
+pub fn verdict(about: &About, o: &Outcome) -> String {
+    let c = &o.counts;
+    let mut v = String::new();
+    if let Ended::Restarted(why) = &o.ended {
+        let _ = write!(v, "The run ended early: {why}. Until then: ");
+    }
+    let needed = least_lead(about.plan, o).map(ms_up).unwrap_or_default();
+    let lead = ms(about.plan.lead);
+    if c.given == 0 {
+        v.push_str("nothing to judge: no packet's time had come.");
+    } else if c.returned == 0 {
+        let _ = write!(
+            v,
+            "FAIL: nothing came back. Is `a67-return box` running at {}, and its port open?",
+            about.plan.to
+        );
+    } else if c.wrong > 0 {
+        let _ = write!(
+            v,
+            "FAIL: {} returns weren't what was expected, the first at frame {}.",
+            c.wrong,
+            c.first_wrong.unwrap_or(0)
+        );
+        if c.unprocessed == c.wrong {
+            v.push_str(" They came back just as they went: is the box on --process thru?");
+        }
+    } else if c.lost() > 0 {
+        let _ = write!(
+            v,
+            "NOT A PASS: {} packets never came back, and no lead would have had them. What did come back \
+             was exact",
+            c.lost()
+        );
+        let _ = match c.late {
+            0 => write!(v, " and in time."),
+            n => write!(v, "; {n} came after their time at a lead of {lead} ms, and {needed} ms was needed."),
+        };
+    } else if c.late > 0 {
+        let _ = write!(
+            v,
+            "LATE: every frame came back exactly, but {} packets came after their time at a lead of {lead} \
+             ms. This run needed {needed} ms at least.",
+            c.late
+        );
+    } else {
+        let _ = write!(
+            v,
+            "PASS: every frame sent came back, exactly as expected, in its place and in time. This run \
+             needed a lead of {needed} ms at least."
+        );
+    }
+    v
+}
+
+/// The report, as printed and kept.
+pub fn render(about: &About, o: &Outcome) -> String {
+    let (plan, c) = (about.plan, &o.counts);
+    let mut t = String::new();
+    let pace = match plan.pace {
+        Pace::Clock => "this machine's monotonic clock",
+        Pace::Unpaced => "none",
+    };
+    let expected = match plan.expect {
+        Process::Invert => "the inverse of what was sent",
+        Process::Thru => "what was sent",
+    };
+    let ended = match &o.ended {
+        Ended::Complete => "its length or its source reached",
+        Ended::Stopped => "stopped",
+        Ended::Restarted(_) => "the box started again",
+    };
+    let frames = |packets: u64| packets * FRAMES as u64;
+    let _ = writeln!(t, "a67-return: a run, begun {}", about.began);
+    let _ = writeln!(t, "to: {}, 48 kHz L24, 2 channels, {FRAMES}-frame packets", plan.to);
+    let _ = writeln!(t, "source: {}", about.source);
+    let _ = writeln!(t, "pace: {pace}");
+    let _ = writeln!(t, "lead: {} ms", ms(plan.lead));
+    let _ = writeln!(t, "ran: {:.1} s; ended: {ended}", o.ran.as_secs_f64());
+    let _ = writeln!(t);
+    let _ = writeln!(t, "frames sent:       {} ({} packets)", frames(c.sent), c.sent);
+    let _ = writeln!(t, "frames returned:   {} ({} packets)", frames(c.returned), c.returned);
+    let exact = match (c.returned, c.wrong) {
+        (_, n) if n > 0 => {
+            format!("no: {n} returns weren't, the first at frame {}", c.first_wrong.unwrap_or(0))
+        }
+        (0, _) => "nothing returned".into(),
+        _ => "yes".into(),
+    };
+    let _ = writeln!(t, "every returned frame exactly {expected}: {exact}");
+    if c.given < c.sent {
+        let _ = writeln!(t, "packets whose time came: {} (the rest are not judged)", c.given);
+    }
+    let _ = writeln!(t, "packets lost:       {}", c.lost());
+    let _ = writeln!(t, "packets late:       {} (at this lead)", c.late);
+    let _ = writeln!(t, "packets reordered:  {} (came back after a later one had)", c.reordered);
+    let _ = writeln!(t, "packets duplicated: {}", c.duplicated);
+    if c.stray + c.stale > 0 {
+        let _ =
+            writeln!(t, "set aside: {} that returned nothing sent, {} too old to compare", c.stray, c.stale);
+    }
+    if let Some(why) = &o.unsent_why {
+        let _ = writeln!(t, "packets this machine couldn't send: {} ({why})", o.unsent);
+    }
+    if plan.pace == Pace::Clock {
+        let _ = writeln!(t, "its own sends were at most {} ms behind its clock", ms(o.behind));
+    }
+    let _ = writeln!(t);
+    let _ = writeln!(
+        t,
+        "{:<22}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}",
+        "round trip, ms", "packets", "least", "median", "99th", "99.9th", "greatest"
+    );
+    row(&mut t, "whole run", o.figures.whole);
+    let (window, twice) = (span(plan.window), span(2 * plan.window));
+    match &o.figures.ends {
+        Some([first, last]) => {
+            for (name, w) in [("first", first), ("last", last)] {
+                row(&mut t, &format!("{name} {window}"), w.spread);
+                let _ = writeln!(t, "  {:<20}lost {}, late {}", "", w.lost, w.late);
+            }
+        }
+        None => {
+            let _ = writeln!(t, "  (shorter than {twice}, so its first and last {window} aren't told apart)");
+        }
+    }
+    let _ = writeln!(t);
+    if let Some(spare) = o.figures.least_spare {
+        // Rounded down: what was to spare, or by how much it was missed.
+        let _ = writeln!(t, "least time to spare: {:.2} ms", (spare as f64 / 10_000.0).floor() / 100.0);
+    }
+    match least_lead(plan, o) {
+        Some(needed) => {
+            let lost = if c.lost() > 0 { " (of those that came back)" } else { "" };
+            let _ = writeln!(t, "least lead with nothing late: {} ms{lost}", ms_up(needed));
+        }
+        None => {
+            let _ = writeln!(t, "least lead with nothing late: not known");
+        }
+    }
+    let _ = writeln!(t);
+    let _ = writeln!(t, "{}", verdict(about, o));
+    t
+}
+
+/// The time that many packets last, as read.
+fn span(packets: u64) -> String {
+    let ms = packets * PACKET.as_millis() as u64;
+    if ms.is_multiple_of(60_000) {
+        format!("{} min", ms / 60_000)
+    } else {
+        format!("{} s", ms as f64 / 1000.0)
+    }
+}
+
+const STEM: &str = "a67-return-";
+
+/// A new file for a report in `dir`, numbered on from the highest there, and never over one.
+pub fn new_file(dir: &Path) -> Result<(PathBuf, File), String> {
+    let said = |e: std::io::Error| format!("a report in {}: {e}", dir.display());
+    let mut number = 0u32;
+    for entry in dir.read_dir().map_err(said)? {
+        let name = entry.map_err(said)?.file_name();
+        let found =
+            name.to_str().and_then(|n| n.strip_prefix(STEM)?.strip_suffix(".txt")?.parse::<u32>().ok());
+        number = number.max(found.unwrap_or(0));
+    }
+    loop {
+        number = number.checked_add(1).ok_or("the reports' numbers have run out")?;
+        let path = dir.join(format!("{STEM}{number:03}.txt"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(said(e)),
+        }
+    }
+}

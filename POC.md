@@ -172,4 +172,17 @@ network only, and bound to the address given.
 
 ## What was seen
 
-**2026-12-04, the sprint.** Steps 1 to 3 built and passing.
+**2026-12-04, the sprint.** Steps 1 to 4 built and passing.
+
+**The measuring run** (step 4), release build, noise at full scale, a lead of 100 ms, a minute
+each, on one machine (Linux 6.12, a PREEMPT_RT kernel; no realtime priority asked for). Round
+trips in ms:
+
+| Run | Packets back, exact | Lost, late, reordered, twice | Least | Median | 99th | 99.9th | Greatest |
+|---|---|---|---|---|---|---|---|
+| loopback | 60000 of 60000 | none | 0.01 | 0.02 | 0.03 | 0.05 | 4.24 |
+| two network namespaces, a veth pair, made unprivileged | 60000 of 60000 | none | 0.01 | 0.02 | 0.03 | 0.05 | 0.77 |
+
+Neither says anything of a real network: no wire, no network card, no switch. The greatest on
+loopback was one trip; why isn't known. A's own sends fell at most 1.0 and 3.2 ms behind its
+clock.

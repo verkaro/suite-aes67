@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use a67_send::Packer;
 
 use crate::audio::{PACKET, PAYLOAD, PAYLOAD_TYPE, Process};
-use crate::run::{Counts, Given, LONGEST_LEAD, Run, returns};
+use crate::run::{Counts, Figures, Given, LONGEST_LEAD, Run, WINDOW, returns};
 use crate::source::Source;
 use crate::sys;
 
@@ -45,6 +45,8 @@ pub struct Plan {
     pub pace: Pace,
     /// The first packet's timestamp.
     pub first: u32,
+    /// Packets in each end of a long run.
+    pub window: u64,
 }
 
 impl Plan {
@@ -56,6 +58,7 @@ impl Plan {
             expect: Process::Invert,
             pace: Pace::Clock,
             first: sys::chance(),
+            window: WINDOW,
         }
     }
 }
@@ -73,6 +76,11 @@ pub enum Ended {
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub counts: Counts,
+    pub figures: Figures,
+    /// How long it ran.
+    pub ran: Duration,
+    /// Paced by the clock: the furthest behind it a send fell.
+    pub behind: Duration,
     pub ended: Ended,
     /// Packets that couldn't be sent, and why the first couldn't.
     pub unsent: u64,
@@ -123,6 +131,7 @@ struct Sending<'a> {
     limit: u64,
     unsent: u64,
     unsent_why: Option<String>,
+    behind: Duration,
 }
 
 impl Sending<'_> {
@@ -193,7 +202,7 @@ pub fn send(
     sys::room(&socket);
     let shared = Shared {
         state: Mutex::new(State {
-            run: Run::new(returns(plan.to), plan.first, plan.expect),
+            run: Run::new(returns(plan.to), plan.first, plan.expect, plan.window),
             given: Vec::new(),
             restarted: None,
         }),
@@ -215,7 +224,9 @@ pub fn send(
             limit: plan.long.map_or(u64::MAX, |d| d.as_nanos().div_ceil(PACKET.as_nanos()) as u64),
             unsent: 0,
             unsent_why: None,
+            behind: Duration::ZERO,
         };
+        let began = Instant::now();
         let paced = match plan.pace {
             Pace::Clock => by_clock(&mut sending, plan.lead, stop, hear),
             Pace::Unpaced => unpaced(&mut sending, stop, hear),
@@ -229,9 +240,17 @@ pub fn send(
             None if stop.load(Ordering::SeqCst) => Ended::Stopped,
             None => Ended::Complete,
         };
-        let counts = state.run.counts().clone();
+        let (counts, figures) = (state.run.counts().clone(), state.run.figures());
         drop(state);
-        Ok(Outcome { counts, ended, unsent: sending.unsent, unsent_why: sending.unsent_why })
+        Ok(Outcome {
+            counts,
+            figures,
+            ran: began.elapsed(),
+            behind: sending.behind,
+            ended,
+            unsent: sending.unsent,
+            unsent_why: sending.unsent_why,
+        })
     })
 }
 
@@ -247,9 +266,16 @@ fn by_clock(
     let mut more = true;
     let (mut tick, mut finished) = (0u32, None);
     loop {
-        sys::sleep_until(start + PACKET * tick);
+        let at = start + PACKET * tick;
+        sys::sleep_until(at);
         tick = tick.checked_add(1).ok_or("the run is too long")?;
-        more = more && !stop.load(Ordering::SeqCst) && sending.next()?;
+        if more {
+            let behind = at.elapsed();
+            more = !stop.load(Ordering::SeqCst) && sending.next()?;
+            if more {
+                sending.behind = sending.behind.max(behind);
+            }
+        }
         let now = Instant::now();
         let mut state = shared.state();
         state.give_due(lead, now);

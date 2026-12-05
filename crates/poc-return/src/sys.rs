@@ -16,6 +16,22 @@ pub fn chance() -> u32 {
     (splitmix(&mut state) >> 32) as u32
 }
 
+/// The date and time here, now, as a report gives it.
+pub fn date() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as libc::time_t);
+    let mut text = [0u8; 64];
+    // SAFETY: `localtime_r` fills a zeroed struct of its own type; `strftime` writes at most the
+    // buffer's length and says how much.
+    let n = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "at an unknown time".into();
+        }
+        libc::strftime(text.as_mut_ptr().cast(), text.len(), c"%Y-%m-%d %H:%M:%S %z".as_ptr(), &tm)
+    };
+    String::from_utf8_lossy(&text[..n]).into_owned()
+}
+
 /// Sleeps until a time on the monotonic clock. Waking late doesn't move what follows.
 pub fn sleep_until(at: Instant) {
     let wait = at.saturating_duration_since(Instant::now());

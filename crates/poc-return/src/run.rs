@@ -9,11 +9,43 @@ use std::time::{Duration, Instant};
 use a67_wire::{Clock, Lane, Out, Stream, header};
 
 use crate::audio::{CHANNELS, FRAMES, PAYLOAD, Payload, Process, RATE, SAMPLES, sample};
+use crate::stats::{Spread, Trips};
 
 /// Packets remembered: half a minute and more of them. A return older than that can't be compared.
 pub const RING: usize = 1 << 15;
 /// The longest lead, well within what is remembered.
 pub const LONGEST_LEAD: Duration = Duration::from_secs(10);
+/// Packets in the first and last five minutes of a run.
+pub const WINDOW: u64 = 5 * 60 * 1000;
+
+/// A packet in `recent` whose return hasn't come; one that came late has [`LATE`] set.
+const AWAY: u32 = u32::MAX;
+const LATE: u32 = 1 << 31;
+
+/// One end of a long run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct End {
+    pub spread: Option<Spread>,
+    pub lost: u64,
+    pub late: u64,
+}
+
+/// What is measured of a run, besides its counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Figures {
+    pub whole: Option<Spread>,
+    /// The first and the last window of packets, if the run is long enough that they're apart.
+    pub ends: Option<[End; 2]>,
+    /// The least time any return had before its time, in nanoseconds: negative if it came after.
+    pub least_spare: Option<i64>,
+}
+
+fn nanos_from(from: Instant, to: Instant) -> i64 {
+    match to.checked_duration_since(from) {
+        Some(d) => d.as_nanos() as i64,
+        None => -(from.duration_since(to).as_nanos() as i64),
+    }
+}
 
 #[derive(Clone)]
 struct Slot {
@@ -79,16 +111,38 @@ pub struct Run {
     clock: Clock,
     highest: Option<u64>,
     counts: Counts,
+    trips: Trips,
+    first_trips: Trips,
+    first_late: u64,
+    /// Each recent packet's round trip in microseconds, for the last window.
+    recent: Vec<u32>,
+    window: u64,
+    least_spare: Option<i64>,
 }
 
 impl Run {
     /// A run whose first packet has the timestamp `first`, expecting back what `expect` makes of
     /// what it sends, from `stream`.
-    pub fn new(stream: Stream, first: u32, expect: Process) -> Run {
+    pub fn new(stream: Stream, first: u32, expect: Process, window: u64) -> Run {
         let mut lane = Lane::new(stream, (0..CHANNELS).collect());
         let clock = Clock::begun_at(first);
         lane.begin(clock.origin().expect("begun"));
-        Run { expect, first, ring: Vec::new(), lane, clock, highest: None, counts: Counts::default() }
+        Run {
+            expect,
+            first,
+            ring: Vec::new(),
+            lane,
+            clock,
+            highest: None,
+            counts: Counts::default(),
+            trips: Trips::default(),
+            first_trips: Trips::default(),
+            first_late: 0,
+            // Room for the window, and for what is sent and not yet due.
+            recent: vec![AWAY; window as usize + RING],
+            window,
+            least_spare: None,
+        }
     }
 
     pub fn counts(&self) -> &Counts {
@@ -109,7 +163,37 @@ impl Run {
         } else {
             self.ring[i] = slot;
         }
+        let n = self.recent.len() as u64;
+        self.recent[(self.counts.sent % n) as usize] = AWAY;
         self.counts.sent += 1;
+    }
+
+    fn spare(&mut self, nanos: i64) {
+        self.least_spare = Some(self.least_spare.map_or(nanos, |least| least.min(nanos)));
+    }
+
+    /// The round trips and the time to spare, as seen so far.
+    pub fn figures(&self) -> Figures {
+        let (given, window) = (self.counts.given, self.window);
+        let ends = (window > 0 && given >= 2 * window).then(|| {
+            let first = End {
+                spread: self.first_trips.spread(),
+                lost: window - self.first_trips.spread().map_or(0, |s| s.count),
+                late: self.first_late,
+            };
+            let (mut trips, mut lost, mut late) = (Trips::default(), 0, 0);
+            for index in given - window..given {
+                match self.recent[(index % self.recent.len() as u64) as usize] {
+                    AWAY => lost += 1,
+                    trip => {
+                        late += u64::from(trip & LATE != 0);
+                        trips.add(u64::from(trip & !LATE));
+                    }
+                }
+            }
+            [first, End { spread: trips.spread(), lost, late }]
+        });
+        Figures { whole: self.trips.spread(), ends, least_spare: self.least_spare }
     }
 
     /// When the oldest packet whose time hasn't come was sent.
@@ -132,6 +216,9 @@ impl Run {
         slot.due = Some(due);
         let dry = slot.dry;
         let came = slot.back.is_some();
+        if let Some(back) = slot.back {
+            self.spare(nanos_from(back, due));
+        }
         self.counts.returned_given += u64::from(came);
         let end = self.clock.origin().expect("begun") + (index + 1) * FRAMES as u64;
         let mut back = [0; SAMPLES];
@@ -200,11 +287,21 @@ impl Run {
         }
         let slot = &mut self.ring[index as usize % RING];
         slot.back = Some(at);
+        let (sent, due) = (slot.sent, slot.due);
         self.counts.returned += 1;
-        if slot.due.is_some() {
+        let us = at.saturating_duration_since(sent).as_micros().min(u128::from(LATE - 2)) as u32;
+        self.trips.add(us.into());
+        if let Some(due) = due {
             self.counts.late += 1;
             self.counts.returned_given += 1;
+            self.spare(nanos_from(at, due));
         }
+        if index < self.window {
+            self.first_trips.add(us.into());
+            self.first_late += u64::from(due.is_some());
+        }
+        let n = self.recent.len() as u64;
+        self.recent[(index % n) as usize] = us | if due.is_some() { LATE } else { 0 };
         match self.highest {
             Some(highest) if index < highest => self.counts.reordered += 1,
             _ => self.highest = Some(index),
@@ -242,7 +339,7 @@ mod tests {
     }
 
     fn run(first: u32) -> Run {
-        Run::new(returns("192.0.2.2:5104".parse().unwrap()), first, Process::Invert)
+        Run::new(returns("192.0.2.2:5104".parse().unwrap()), first, Process::Invert, 4)
     }
 
     /// B's return of packet `k`.
@@ -318,5 +415,48 @@ mod tests {
         run.arrived(&back(&run, 3, &mut b), t).unwrap();
         let c = run.counts();
         assert_eq!((c.returned, c.stale, c.late, c.lost(), c.wrong), (packets - 1, 1, 0, 1, 0));
+    }
+
+    #[test]
+    fn round_trips_and_time_to_spare_are_measured_and_a_long_run_told_at_both_ends() {
+        let (mut run, mut b, t) = (run(0), Packer::new(PAYLOAD_TYPE, 9, 0), Instant::now());
+        let ms = Duration::from_millis;
+        // Twelve packets at a lead of 10 ms, in windows of four. Packet 1 is lost; 2 takes
+        // 12 ms; 9 is lost; 11 takes 7 ms; the rest 2 ms.
+        for k in 0..12 {
+            let sent = t + ms(k);
+            run.sent(&dry(k), sent);
+            let trip = match k {
+                1 | 9 => None,
+                2 => Some(12),
+                11 => Some(7),
+                _ => Some(2),
+            };
+            if let Some(trip) = trip.filter(|&t| t <= 10) {
+                run.arrived(&back(&run, k, &mut b), sent + ms(trip)).unwrap();
+            }
+            run.give(sent + ms(10)).unwrap();
+            if let Some(trip) = trip.filter(|&t| t > 10) {
+                run.arrived(&back(&run, k, &mut b), sent + ms(trip)).unwrap();
+            }
+        }
+        let f = run.figures();
+        let whole = f.whole.unwrap();
+        assert_eq!((whole.count, whole.least, whole.greatest), (10, ms(2), ms(12)));
+        // 2 came 2 ms after its time: so 12 ms of lead would have had nothing late.
+        assert_eq!(f.least_spare, Some(-2_000_000));
+        let [first, last] = f.ends.unwrap();
+        assert_eq!((first.lost, first.late, first.spread.unwrap().greatest), (1, 1, ms(12)));
+        assert_eq!((last.lost, last.late, last.spread.unwrap().greatest), (1, 0, ms(7)));
+    }
+
+    #[test]
+    fn a_short_run_is_not_told_at_its_ends() {
+        let (mut run, t) = (run(0), Instant::now());
+        for k in 0..7 {
+            run.sent(&dry(k), t);
+            run.give(t);
+        }
+        assert_eq!((run.figures().ends, run.figures().whole, run.figures().least_spare), (None, None, None));
     }
 }

@@ -66,3 +66,10 @@ pub fn run(plan: &Plan, source: Source) -> (Outcome, Vec<Given>) {
     let outcome = send(plan, source, &AtomicBool::new(false), &mut |g| heard.push(g.clone())).unwrap();
     (outcome, heard)
 }
+
+/// A new, empty folder of a test's own.
+pub fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("a67-return-{name}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
