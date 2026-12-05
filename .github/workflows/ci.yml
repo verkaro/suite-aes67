@@ -1,0 +1,44 @@
+# The family's CI (SHAPE P6, 2026-11-11). A tool copies this file to .github/workflows/ci.yml
+# with its first Cargo.toml, or at its next session if it has none. It runs what
+# `./family.sh check --slow` runs, the same three commands, so a green check here is a green check
+# there.
+#
+# CI has no .cargo patch, so the suites are fetched as Cargo.toml pins them: a pin to a commit
+# that isn't on GitHub fails here. (Push the suite first.)
+#
+# JACK2's headers are for anything that touches audio; the console's Terminus fonts are for a
+# panel's tests that draw. A tool that needs more adds it to the apt line, with why beside it,
+# and keeps the three cargo lines as they are. `./family.sh ci` checks for those three.
+#
+# Nothing here needs a screen, an input device or a running jackd: JACK tests are opt-in and
+# stay off, and a real screen stays Warren's to try.
+#
+# The slow tests run here, with FAMILY_SLOW (Warren, 2026-11-12): `./family.sh check` leaves them
+# out so a suite's push isn't held up, and `--slow` runs them there. `./family.sh ci` checks it.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch cancels the run before it, to spare a private repository's
+# minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      FAMILY_SLOW: 1
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libjack-jackd2-dev console-setup-linux
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test

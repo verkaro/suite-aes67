@@ -1,0 +1,191 @@
+//! One stream's packets put in the place their RTP timestamps say, and its frames given out in
+//! order: what was sent, sample for sample, with nothing resampled. A packet that never came is
+//! silence in its place, its place and length said. Streams whose senders share a timestamp base
+//! stay aligned through one [`Clock`]; with no shared base their places can't be compared.
+//! No sockets or files here.
+//!
+//! Moved here from vkro's `takeup` (`netrec.rs`), 2026-12-04.
+
+use std::collections::BTreeMap;
+
+use crate::net::Stream;
+use crate::rtp::{header, l24};
+
+/// How far past a missing packet the newest may run before the packet is given up for lost: a
+/// tenth of a second at the stream's rate.
+pub fn window(rate: u32) -> u64 {
+    rate as u64 / 10
+}
+
+/// A timestamp further than this from the last is a sender started again, not a packet: ten
+/// minutes at the stream's rate.
+fn jump(rate: u32) -> u64 {
+    600 * rate as u64
+}
+
+/// What a lane gives to be written: frames of its picked channels, interleaved, or silence.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Audio(Vec<f32>),
+    /// Frames missing, and where they start, in frames from the take's start.
+    Silence {
+        at: u64,
+        frames: u64,
+    },
+}
+
+/// Where timestamps are counted from: the first one seen of any stream, so the streams' places
+/// can be compared. A shared base is the senders'; this only unwraps it.
+#[derive(Debug, Default)]
+pub struct Clock(Option<(u32, u64)>);
+
+/// The first timestamp's place: far from 0 either way, so that unwrapping never goes below it.
+const ORIGIN: u64 = 1 << 40;
+
+/// One stream: its packets put in order by timestamp, and the frames given out in order.
+#[derive(Debug)]
+pub struct Lane {
+    pub stream: Stream,
+    /// The stream's channels to keep, from 0, in the order of the tracks they become.
+    pub picks: Vec<usize>,
+    pending: BTreeMap<u64, Vec<f32>>,
+    /// The place of the next frame to give out, once the take has started.
+    next: Option<u64>,
+    start: u64,
+    /// The end of the newest packet.
+    newest: u64,
+    last: Option<(u32, u64)>,
+    ssrc: Option<u32>,
+    pub first: Option<u64>,
+    pub packets: u64,
+    pub gaps: u64,
+    pub missing: u64,
+    /// Packets that came after their place had been given out (as silence).
+    pub late: u64,
+    pub malformed: u64,
+    /// Frames the caller has said it wrote ([`Lane::wrote`]).
+    out: u64,
+}
+
+impl Lane {
+    pub fn new(stream: Stream, picks: Vec<usize>) -> Lane {
+        Lane {
+            stream,
+            picks,
+            pending: BTreeMap::new(),
+            next: None,
+            start: 0,
+            newest: 0,
+            last: None,
+            ssrc: None,
+            first: None,
+            packets: 0,
+            gaps: 0,
+            missing: 0,
+            late: 0,
+            malformed: 0,
+            out: 0,
+        }
+    }
+
+    /// Takes a packet in. An error when the sender has started again (a new SSRC, or a timestamp
+    /// that jumped), since what follows has no place in this take.
+    pub fn accept(&mut self, packet: &[u8], clock: &mut Clock) -> Result<(), String> {
+        let Some(h) = header(packet) else {
+            self.malformed += 1;
+            return Ok(());
+        };
+        let channels = self.stream.channels;
+        let audio = &packet[h.payload..];
+        if audio.is_empty() || !audio.len().is_multiple_of(channels * 3) {
+            self.malformed += 1;
+            return Ok(());
+        }
+        if self.ssrc.is_some_and(|s| s != h.ssrc) {
+            return Err(format!("{}'s sender started again (a new SSRC)", self.stream.name));
+        }
+        self.ssrc = Some(h.ssrc);
+        let at = match (self.last, clock.0) {
+            (Some((t, e)), _) | (None, Some((t, e))) => {
+                e.wrapping_add_signed(h.timestamp.wrapping_sub(t) as i32 as i64)
+            }
+            (None, None) => {
+                clock.0 = Some((h.timestamp, ORIGIN));
+                ORIGIN
+            }
+        };
+        if self.last.is_some() && at.abs_diff(self.newest) > jump(self.stream.rate) {
+            return Err(format!("{}'s timestamps jumped: its sender started again", self.stream.name));
+        }
+        self.last = Some((h.timestamp, at));
+        self.packets += 1;
+        self.first.get_or_insert(at);
+        let n = (audio.len() / (channels * 3)) as u64;
+        self.newest = self.newest.max(at + n);
+        if self.next.is_some_and(|next| at + n <= next) {
+            self.late += 1;
+            return Ok(());
+        }
+        let mut frames = Vec::with_capacity(n as usize * self.picks.len());
+        for f in audio.chunks_exact(channels * 3) {
+            for &c in &self.picks {
+                let s = &f[c * 3..c * 3 + 3];
+                frames.push(l24([s[0], s[1], s[2]]));
+            }
+        }
+        self.pending.insert(at, frames);
+        Ok(())
+    }
+
+    /// How far its newest packet reaches past the take's start, in frames.
+    pub fn reach(&self) -> u64 {
+        self.newest.saturating_sub(self.start)
+    }
+
+    /// Starts giving out frames from `start`: what came before is let go.
+    pub fn begin(&mut self, start: u64) {
+        self.start = start;
+        self.next = Some(start);
+    }
+
+    /// The frames that can be given out now: in order, with silence for a packet given up for
+    /// lost once the newest is a `window` past it, or for every one still missing when `all`.
+    pub fn drain(&mut self, all: bool) -> Vec<Out> {
+        let mut out = Vec::new();
+        let Some(mut next) = self.next else { return out };
+        let p = self.picks.len();
+        while let Some((&at, _)) = self.pending.first_key_value() {
+            let mut frames = self.pending.remove(&at).unwrap();
+            let n = (frames.len() / p) as u64;
+            if at + n <= next {
+                continue; // before the start, or a copy of what was given out
+            }
+            if at < next {
+                frames.drain(..((next - at) as usize * p)); // overlaps the start
+            } else if at > next {
+                if !all && self.newest - next <= window(self.stream.rate) {
+                    self.pending.insert(at, frames); // may yet come
+                    break;
+                }
+                self.gaps += 1;
+                self.missing += at - next;
+                out.push(Out::Silence { at: next - self.start, frames: at - next });
+                next = at;
+            }
+            next += (frames.len() / p) as u64;
+            out.push(Out::Audio(frames));
+        }
+        self.next = Some(next);
+        out
+    }
+
+    /// Frames the caller has said it wrote: of what [`Lane::drain`] gave, as much as was kept.
+    pub fn written_out(&self) -> u64 {
+        self.out
+    }
+
+    /// Says `n` more frames were written.
+    pub fn wrote(&mut self, n: u64) {
+        self.out += n;
+    }
+}
