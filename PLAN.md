@@ -1,7 +1,8 @@
 # Plan: what vkro could still contribute
 
 **Next (Warren, 2026-12-04): a proof of concept, `POC.md`** — a return placed by its
-timestamps between two machines, as a sprint. Not begun. What follows is apart from it.
+timestamps between two machines, as a sprint. Begun that day; `POC.md` says where it stands. What follows
+is apart from it.
 
 Written 2026-12-04, at Warren's asking, from vkro's code at `b954f15`. **All of it is optional,
 and nothing here is decided.** vkro is a private tool of the family; its paths are given as

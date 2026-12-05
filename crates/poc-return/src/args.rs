@@ -1,0 +1,222 @@
+//! The command line.
+
+use std::net::{SocketAddrV4, UdpSocket};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use a67_return::audio::{FRAMES, Process};
+use a67_return::send::{Ended, Plan, send};
+use a67_return::source::Source;
+use a67_return::{echo, sys};
+
+const HELP: &str = "\
+a67-return: a return placed by its timestamps (a proof of concept, POC.md)
+
+  a67-return box --listen ADDR:PORT [--process invert|thru]
+      B: sends each packet back to where it came from, at its own timestamp, until interrupted.
+
+  a67-return send --to ADDR:PORT (--noise [--seed N] | --file PATH)
+                  [--for TIME] [--lead TIME] [--expect invert|thru]
+      A: sends audio to the box and holds it against what comes back. --lead is how long after
+      sending a frame A plays its dry copy (100ms). --file is raw signed 24-bit little-endian
+      stereo at 48 kHz.
+
+Times: 100ms, 30s, 1m, 1h. Unicast IPv4 only, for a network you trust.";
+
+#[derive(Debug)]
+pub enum Command {
+    Help,
+    Box { listen: SocketAddrV4, process: Process },
+    Send { plan: Plan, source: Given },
+}
+
+#[derive(Debug)]
+pub enum Given {
+    Noise { seed: u64 },
+    File(PathBuf),
+}
+
+/// The options after a command, each taken once; what's left over is refused.
+struct Options(Vec<String>);
+
+impl Options {
+    fn flag(&mut self, name: &str) -> bool {
+        let at = self.0.iter().position(|a| a == name);
+        at.map(|i| self.0.remove(i)).is_some()
+    }
+
+    fn value(&mut self, name: &str) -> Result<Option<String>, String> {
+        let Some(i) = self.0.iter().position(|a| a == name) else { return Ok(None) };
+        if i + 1 >= self.0.len() {
+            return Err(format!("{name} needs a value"));
+        }
+        self.0.remove(i);
+        Ok(Some(self.0.remove(i)))
+    }
+
+    fn needed(&mut self, name: &str) -> Result<String, String> {
+        self.value(name)?.ok_or_else(|| format!("{name} is needed"))
+    }
+
+    fn process(&mut self, name: &str) -> Result<Process, String> {
+        match self.value(name)? {
+            None => Ok(Process::default()),
+            Some(v) => Process::named(&v).ok_or_else(|| format!("{name} is invert or thru, not {v}")),
+        }
+    }
+
+    fn done(self) -> Result<(), String> {
+        match self.0.first() {
+            None => Ok(()),
+            Some(a) => Err(format!("{a}: not an option here (a67-return --help)")),
+        }
+    }
+}
+
+/// An address and port to send to or listen at: one machine's, never a group or everyone.
+pub fn address(text: &str) -> Result<SocketAddrV4, String> {
+    let a: SocketAddrV4 = text.parse().map_err(|_| format!("{text}: not an IPv4 ADDR:PORT"))?;
+    if a.ip().is_multicast() || a.ip().is_broadcast() {
+        return Err(format!("{text}: one machine's address, not a group or a broadcast"));
+    }
+    Ok(a)
+}
+
+/// A time as given: a number and `ms`, `s`, `m` or `h`.
+pub fn time(text: &str) -> Result<Duration, String> {
+    let bad = || format!("{text}: not a time such as 100ms, 30s, 1m or 1h");
+    let split = text.find(|c: char| c.is_ascii_alphabetic()).ok_or_else(bad)?;
+    let (number, unit) = text.split_at(split);
+    let each = match unit {
+        "ms" => 0.001,
+        "s" => 1.0,
+        "m" => 60.0,
+        "h" => 3600.0,
+        _ => return Err(bad()),
+    };
+    let n: f64 = number.parse().map_err(|_| bad())?;
+    Duration::try_from_secs_f64(n * each).map_err(|_| bad())
+}
+
+pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let Some(name) = args.next() else { return Ok(Command::Help) };
+    let mut o = Options(args.collect());
+    if matches!(name.as_str(), "--help" | "-h" | "help") || o.flag("--help") {
+        return Ok(Command::Help);
+    }
+    let command = match name.as_str() {
+        "box" => Command::Box { listen: address(&o.needed("--listen")?)?, process: o.process("--process")? },
+        "send" => {
+            let to = address(&o.needed("--to")?)?;
+            if to.ip().is_unspecified() || to.port() == 0 {
+                return Err(format!("{to}: nowhere to send to"));
+            }
+            let mut plan = Plan::new(to);
+            if let Some(v) = o.value("--lead")? {
+                plan.lead = time(&v)?;
+            }
+            if let Some(v) = o.value("--for")? {
+                plan.long = Some(time(&v)?);
+            }
+            plan.expect = o.process("--expect")?;
+            let noise = o.flag("--noise");
+            let seed = o.value("--seed")?;
+            let source = match (noise, o.value("--file")?) {
+                (true, None) => {
+                    let seed = seed.map_or(Ok(1), |s| s.parse().map_err(|_| format!("{s}: not a seed")))?;
+                    Given::Noise { seed }
+                }
+                (false, Some(path)) if seed.is_none() => Given::File(path.into()),
+                _ => return Err("one source: --noise (with --seed, if wanted) or --file PATH".into()),
+            };
+            Command::Send { plan, source }
+        }
+        _ => return Err(format!("{name}: not a command (a67-return --help)")),
+    };
+    o.done()?;
+    Ok(command)
+}
+
+impl Command {
+    pub fn run(self) -> Result<(), String> {
+        match self {
+            Command::Help => println!("{HELP}"),
+            Command::Box { listen, process } => {
+                let socket = UdpSocket::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+                let at = socket.local_addr().map_err(|e| e.to_string())?;
+                let stop = sys::on_interrupt();
+                eprintln!("box: listening on {at}, process {}", process.name());
+                echo::serve(&socket, process, stop, &mut |line| eprintln!("box: {line}"))?;
+            }
+            Command::Send { plan, source } => {
+                let source = match source {
+                    Given::Noise { seed } => Source::noise(seed, 0),
+                    Given::File(path) => Source::file(&path)?,
+                };
+                let outcome = send(&plan, source, sys::on_interrupt(), &mut |_| {})?;
+                let c = &outcome.counts;
+                println!("frames sent: {}", c.sent * FRAMES as u64);
+                println!("frames returned: {}", c.returned * FRAMES as u64);
+                println!("returns not as expected: {}", c.wrong);
+                if let Ended::Restarted(why) = outcome.ended {
+                    return Err(why);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Command, String> {
+        command(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn times_are_read() {
+        assert_eq!(time("100ms"), Ok(Duration::from_millis(100)));
+        assert_eq!(time("1.5s"), Ok(Duration::from_millis(1500)));
+        assert_eq!(time("1m"), Ok(Duration::from_secs(60)));
+        assert_eq!(time("1h"), Ok(Duration::from_secs(3600)));
+        for bad in ["100", "ms", "-1s", "1d", "1e99h"] {
+            assert!(time(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_commands_of_the_proof_are_read() {
+        let Ok(Command::Box { listen, process }) = parse("box --listen 192.0.2.2:5104") else { panic!() };
+        assert_eq!((listen.to_string().as_str(), process), ("192.0.2.2:5104", Process::Invert));
+        let Ok(Command::Send { plan, source: Given::Noise { seed: 1 } }) =
+            parse("send --to 192.0.2.2:5104 --noise --for 1m --lead 100ms")
+        else {
+            panic!()
+        };
+        assert_eq!((plan.long, plan.lead), (Some(Duration::from_secs(60)), Duration::from_millis(100)));
+        assert!(matches!(
+            parse("send --to 192.0.2.2:5104 --file source.s24"),
+            Ok(Command::Send { source: Given::File(_), .. })
+        ));
+    }
+
+    #[test]
+    fn what_is_not_wanted_is_refused() {
+        for bad in [
+            "box",
+            "box --listen 239.1.2.3:5104",
+            "box --listen 239.255.255.255:9875",
+            "box --listen 255.255.255.255:5104",
+            "send --to 192.0.2.2:5104",
+            "send --to 192.0.2.2:5104 --noise --file x",
+            "send --to 0.0.0.0:5104 --noise",
+            "send --to 192.0.2.2:5104 --noise --loudly",
+            "box --listen 192.0.2.2:5104 --process reverb",
+            "play",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+}

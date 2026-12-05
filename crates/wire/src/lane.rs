@@ -42,6 +42,19 @@ pub struct Clock(Option<(u32, u64)>);
 /// The first timestamp's place: far from 0 either way, so that unwrapping never goes below it.
 const ORIGIN: u64 = 1 << 40;
 
+impl Clock {
+    /// A clock begun at a timestamp already known, as by whoever chose it: places are counted
+    /// from there, whichever packet comes first, even if that one never does.
+    pub fn begun_at(timestamp: u32) -> Clock {
+        Clock(Some((timestamp, ORIGIN)))
+    }
+
+    /// The place of the first timestamp, once there is one.
+    pub fn origin(&self) -> Option<u64> {
+        self.0.map(|(_, place)| place)
+    }
+}
+
 /// One stream: its packets put in order by timestamp, and the frames given out in order.
 #[derive(Debug)]
 pub struct Lane {
@@ -65,6 +78,8 @@ pub struct Lane {
     pub malformed: u64,
     /// Frames the caller has said it wrote ([`Lane::wrote`]).
     out: u64,
+    /// Whether the last frames given out were silence, so that one gap isn't counted twice.
+    silent: bool,
 }
 
 impl Lane {
@@ -85,6 +100,7 @@ impl Lane {
             late: 0,
             malformed: 0,
             out: 0,
+            silent: false,
         }
     }
 
@@ -173,7 +189,45 @@ impl Lane {
                 next = at;
             }
             next += (frames.len() / p) as u64;
+            self.silent = false;
             out.push(Out::Audio(frames));
+        }
+        self.next = Some(next);
+        out
+    }
+
+    /// Every frame up to the place `end`, given out now, with silence for whatever hasn't come:
+    /// for a player whose time for them has come, with no wait for a late packet. What lies past
+    /// `end` is kept. A gap given out in pieces is counted once.
+    pub fn drain_to(&mut self, end: u64) -> Vec<Out> {
+        let mut out = Vec::new();
+        let Some(mut next) = self.next else { return out };
+        let p = self.picks.len();
+        while next < end {
+            match self.pending.first_key_value() {
+                Some((&at, _)) if at <= next => {
+                    let mut frames = self.pending.remove(&at).unwrap();
+                    if at + (frames.len() / p) as u64 <= next {
+                        continue; // before the start, or a copy of what was given out
+                    }
+                    frames.drain(..((next - at) as usize * p));
+                    if next + (frames.len() / p) as u64 > end {
+                        let kept = frames.split_off((end - next) as usize * p);
+                        self.pending.entry(end).or_insert(kept);
+                    }
+                    next += (frames.len() / p) as u64;
+                    self.silent = false;
+                    out.push(Out::Audio(frames));
+                }
+                first => {
+                    let to = first.map_or(end, |(&at, _)| at.min(end));
+                    self.gaps += u64::from(!self.silent);
+                    self.missing += to - next;
+                    self.silent = true;
+                    out.push(Out::Silence { at: next - self.start, frames: to - next });
+                    next = to;
+                }
+            }
         }
         self.next = Some(next);
         out

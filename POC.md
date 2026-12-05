@@ -1,7 +1,8 @@
 # A proof of concept: a return placed by its timestamps, between two machines
 
-Written 2026-12-04 by the family's session, at Warren's asking. **Nothing here is built or
-tried.** What is said of the network is expectation until a run says otherwise.
+Written 2026-12-04 by the family's session, at Warren's asking, before anything was built.
+What is said of the network is expectation until a run says otherwise: "What was seen", at the
+end, says what has been.
 
 > "I'd ask for a POC that can be run between two networked machines, as we alread know the IR
 > latency is not an issue. A sprint therefore is in order with pauses only at steps that are
@@ -168,3 +169,7 @@ network only, and bound to the address given.
 - Write what was seen here, dated, as seen.
 - `cargo check` in vkro (patched to this folder), and put its `Cargo.lock` back as it was.
 - Before any push: Warren's word.
+
+## What was seen
+
+**2026-12-04, the sprint.** Steps 1 and 2 built and passing.

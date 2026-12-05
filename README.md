@@ -12,6 +12,7 @@ packets of 24-bit audio. There is no PTP clock, and no crate here sends on a net
 |---|---|
 | `a67-wire` | Audio on the network, as received |
 | `a67-send` | Audio on the network, as sent |
+| `a67-return`, in `crates/poc-return` | A proof of concept's program, not a shared crate: no tool pins it (`POC.md`) |
 
 ### a67-wire
 
@@ -22,7 +23,7 @@ packets of 24-bit audio. There is no PTP clock, and no crate here sends on a net
 | `header`, `Header`, `l24` | an RTP header (RFC 3550), and one 24-bit sample |
 | `Count` | a stream's packets counted: lost and late by sequence number, the longest wait, each channel's peak |
 | `join`, `Stream`, `Probe` | a multicast group joined, sharing its port; streams counted on a thread each |
-| `Lane`, `Clock`, `Out`, `window` | one stream's samples put in place by RTP timestamp, a lost packet as silence in its place |
+| `Lane`, `Clock`, `Out`, `window` | one stream's samples put in place by RTP timestamp, a lost packet as silence in its place; given out as the window allows (`drain`), or up to a place at once (`drain_to`) |
 
 **What it reads, and what it doesn't:**
 
@@ -75,7 +76,7 @@ a67-wire = { path = "../suite-aes67/crates/wire" }
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                      # opens no socket, needs no network or audio server
+cargo test                      # sockets on 127.0.0.1 only; needs no network or audio server
 ```
 
 MIT.

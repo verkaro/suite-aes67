@@ -5,6 +5,11 @@ what a tool has to do about it. Read it before moving a pin.
 
 ## 2026-12-04
 
+- `a67-return` (`crates/poc-return`): new, the proof of concept in `POC.md`, with `box` and
+  `send`. Not published and not for pinning.
+- `a67-wire`: added `Clock::begun_at` and `Clock::origin`, for a stream whose first timestamp is
+  already known, and `Lane::drain_to`, which gives out everything up to a place at once. Nothing
+  that was there behaves differently: nothing to move.
 - `a67-send`: new. A 24-bit sample encoded (`l24`) and RTP packets made (`Packer`). A new
   crate: nothing to move from.
 - `a67-wire`: new, moved from vkro's `takeup` (`VENDORED.md`). Against what it was there:

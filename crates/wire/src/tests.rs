@@ -270,6 +270,45 @@ mod placing {
     }
 
     #[test]
+    fn a_clock_begun_at_a_known_timestamp_places_a_stream_whose_first_packet_is_lost() {
+        let mut clock = Clock::begun_at(u32::MAX - 47);
+        let mut lane = pair();
+        lane.begin(clock.origin().unwrap());
+        // The packet at the known timestamp never comes; the next two are across the wrap.
+        lane.accept(&pkt(0, 7, 2, 48), &mut clock).unwrap();
+        lane.accept(&pkt(48, 7, 2, 48), &mut clock).unwrap();
+        let (shape, samples) = take(&lane.drain_to(clock.origin().unwrap() + 144));
+        assert_eq!(shape, vec![(0, 48), (48, 0), (48, 0)]);
+        assert_eq!(samples[0], as_f32(value(0, 0)));
+        assert_eq!(Clock::default().origin(), None);
+    }
+
+    #[test]
+    fn frames_are_given_out_up_to_a_place_without_waiting() {
+        let mut clock = Clock::begun_at(0);
+        let (mut lane, origin) = (pair(), clock.origin().unwrap());
+        lane.begin(origin);
+        lane.accept(&pkt(0, 7, 2, 48), &mut clock).unwrap();
+        lane.accept(&pkt(96, 7, 2, 48), &mut clock).unwrap();
+        // Part of a packet: the rest of it is kept.
+        let (shape, samples) = take(&lane.drain_to(origin + 20));
+        assert_eq!((shape, samples.len()), (vec![(20, 0)], 40));
+        let (shape, samples) = take(&lane.drain_to(origin + 60));
+        assert_eq!(shape, vec![(28, 0), (0, 12)]);
+        assert_eq!(samples[0], as_f32(value(20, 0)));
+        // The rest of the same gap, and what came after it; nothing twice.
+        assert_eq!(take(&lane.drain_to(origin + 144)).0, vec![(0, 36), (48, 0)]);
+        assert!(lane.drain_to(origin + 100).is_empty());
+        assert_eq!((lane.gaps, lane.missing, lane.late), (1, 48, 0));
+        // Too late: its place has been given out.
+        lane.accept(&pkt(48, 7, 2, 48), &mut clock).unwrap();
+        assert_eq!(lane.late, 1);
+        // Nothing at all there.
+        assert_eq!(lane.drain_to(origin + 192), vec![Out::Silence { at: 144, frames: 48 }]);
+        assert_eq!(lane.gaps, 2);
+    }
+
+    #[test]
     fn what_is_still_missing_at_the_end_is_silence() {
         let (mut lane, mut clock) = (pair(), Clock::default());
         lane.accept(&pkt(0, 7, 2, 48), &mut clock).unwrap();

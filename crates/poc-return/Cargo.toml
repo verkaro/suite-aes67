@@ -1,0 +1,16 @@
+# The proof of concept in POC.md, not a shared crate: no tool pins it (2026-12-04).
+
+[package]
+name = "a67-return"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "A proof of concept: a return from another machine placed by its RTP timestamps"
+
+[dependencies]
+a67-send.workspace = true
+a67-wire.workspace = true
+libc.workspace = true

@@ -1,0 +1,64 @@
+//! A box of a test's own, on `127.0.0.1`, and a run against it.
+
+use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+
+use a67_return::audio::Process;
+use a67_return::echo;
+use a67_return::run::Given;
+use a67_return::send::{Outcome, Plan, send};
+use a67_return::source::Source;
+
+pub fn local() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+pub fn v4(socket: &UdpSocket) -> SocketAddrV4 {
+    match socket.local_addr().unwrap() {
+        SocketAddr::V4(a) => a,
+        SocketAddr::V6(a) => panic!("{a}"),
+    }
+}
+
+pub struct Box_ {
+    pub at: SocketAddrV4,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Box_ {
+    pub fn start(process: Process) -> Box_ {
+        Box_::on(local(), process)
+    }
+
+    pub fn on(socket: UdpSocket, process: Process) -> Box_ {
+        let at = v4(&socket);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = thread::spawn(move || echo::serve(&socket, process, &stopped, &mut |_| {}).unwrap());
+        Box_ { at, stop, thread: Some(thread) }
+    }
+
+    /// Stops it, and waits until its socket is let go.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
+}
+
+impl Drop for Box_ {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A run to its end, and every packet's time as it was heard.
+pub fn run(plan: &Plan, source: Source) -> (Outcome, Vec<Given>) {
+    let mut heard = Vec::new();
+    let outcome = send(plan, source, &AtomicBool::new(false), &mut |g| heard.push(g.clone())).unwrap();
+    (outcome, heard)
+}

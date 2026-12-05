@@ -1,0 +1,232 @@
+//! A's account of a run, with no socket or clock in it: each packet sent, each return, and the
+//! return's frames given out in their places when their time comes. The times are the caller's.
+//!
+//! A packet's time comes when A plays its dry copy: [`Run::give`]. A return that isn't there by
+//! then is silence in its place, and late if it comes after all, lost if it never does.
+
+use std::time::{Duration, Instant};
+
+use a67_wire::{Clock, Lane, Out, Stream, header};
+
+use crate::audio::{CHANNELS, FRAMES, PAYLOAD, Payload, Process, RATE, SAMPLES, sample};
+
+/// Packets remembered: half a minute and more of them. A return older than that can't be compared.
+pub const RING: usize = 1 << 15;
+/// The longest lead, well within what is remembered.
+pub const LONGEST_LEAD: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct Slot {
+    sent: Instant,
+    /// When its time came.
+    due: Option<Instant>,
+    /// When its return first came.
+    back: Option<Instant>,
+    dry: Payload,
+}
+
+/// One packet's time come: what A sent, and what is back for the same frames.
+#[derive(Debug, Clone)]
+pub struct Given {
+    /// Which packet, from 0.
+    pub index: u64,
+    pub dry: Payload,
+    /// The return, frames interleaved; silence where nothing had come.
+    pub back: [i32; SAMPLES],
+    /// Whether the return was there in time.
+    pub came: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Counts {
+    pub sent: u64,
+    /// Packets whose time has come.
+    pub given: u64,
+    /// Packets that came back, each counted once, in time or not.
+    pub returned: u64,
+    /// Of those whose time has come, the ones that came back.
+    returned_given: u64,
+    /// Came back after their time.
+    pub late: u64,
+    /// Came back after a later one had.
+    pub reordered: u64,
+    /// Copies of a return already in.
+    pub duplicated: u64,
+    /// Returns whose audio wasn't what was expected.
+    pub wrong: u64,
+    /// Of those, the ones that were just what was sent, unprocessed.
+    pub unprocessed: u64,
+    /// The first frame, from the run's start, that came back wrong.
+    pub first_wrong: Option<u64>,
+    /// Packets that weren't a return of anything sent.
+    pub stray: u64,
+    /// Returns too old to compare.
+    pub stale: u64,
+}
+
+impl Counts {
+    /// Packets whose time has come and whose return never has.
+    pub fn lost(&self) -> u64 {
+        self.given - self.returned_given
+    }
+}
+
+pub struct Run {
+    expect: Process,
+    first: u32,
+    ring: Vec<Slot>,
+    lane: Lane,
+    clock: Clock,
+    highest: Option<u64>,
+    counts: Counts,
+}
+
+impl Run {
+    /// A run whose first packet has the timestamp `first`, expecting back what `expect` makes of
+    /// what it sends, from `stream`.
+    pub fn new(stream: Stream, first: u32, expect: Process) -> Run {
+        let mut lane = Lane::new(stream, (0..CHANNELS).collect());
+        let clock = Clock::begun_at(first);
+        lane.begin(clock.origin().expect("begun"));
+        Run { expect, first, ring: Vec::new(), lane, clock, highest: None, counts: Counts::default() }
+    }
+
+    pub fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    /// The timestamp of packet `index`.
+    pub fn timestamp(&self, index: u64) -> u32 {
+        self.first.wrapping_add((index as u32).wrapping_mul(FRAMES as u32))
+    }
+
+    /// The next packet, sent `at`.
+    pub fn sent(&mut self, dry: &Payload, at: Instant) {
+        let slot = Slot { sent: at, due: None, back: None, dry: *dry };
+        let i = self.counts.sent as usize % RING;
+        if i == self.ring.len() {
+            self.ring.push(slot);
+        } else {
+            self.ring[i] = slot;
+        }
+        self.counts.sent += 1;
+    }
+
+    /// When the oldest packet whose time hasn't come was sent.
+    pub fn waiting_since(&self) -> Option<Instant> {
+        (self.counts.given < self.counts.sent).then(|| self.ring[self.counts.given as usize % RING].sent)
+    }
+
+    /// Whether the oldest packet whose time hasn't come is back.
+    pub fn next_is_back(&self) -> bool {
+        self.counts.given < self.counts.sent && self.ring[self.counts.given as usize % RING].back.is_some()
+    }
+
+    /// The time of the oldest packet still waiting has come, at `due`.
+    pub fn give(&mut self, due: Instant) -> Option<Given> {
+        let index = self.counts.given;
+        if index >= self.counts.sent {
+            return None;
+        }
+        let slot = &mut self.ring[index as usize % RING];
+        slot.due = Some(due);
+        let dry = slot.dry;
+        let came = slot.back.is_some();
+        self.counts.returned_given += u64::from(came);
+        let end = self.clock.origin().expect("begun") + (index + 1) * FRAMES as u64;
+        let mut back = [0; SAMPLES];
+        let mut at = 0;
+        for out in self.lane.drain_to(end) {
+            match out {
+                Out::Audio(frames) => {
+                    for (b, f) in back[at..].iter_mut().zip(&frames) {
+                        *b = (f * 8_388_608.0) as i32;
+                    }
+                    at += frames.len();
+                }
+                Out::Silence { frames, .. } => at += frames as usize * CHANNELS,
+            }
+        }
+        self.counts.given += 1;
+        Some(Given { index, dry, back, came })
+    }
+
+    /// Which packet a return's timestamp is that of.
+    fn index(&self, timestamp: u32) -> Option<u64> {
+        let newest = self.counts.sent.checked_sub(1)?;
+        let from_newest = timestamp.wrapping_sub(self.timestamp(newest)) as i32 as i64;
+        if from_newest > 0 || from_newest % FRAMES as i64 != 0 {
+            return None;
+        }
+        newest.checked_add_signed(from_newest / FRAMES as i64)
+    }
+
+    /// A packet that came `at`. An error when B has started again, which ends the run.
+    pub fn arrived(&mut self, packet: &[u8], at: Instant) -> Result<(), String> {
+        let found = header(packet).and_then(|h| Some((h, self.index(h.timestamp)?)));
+        let Some((h, index)) = found else {
+            self.counts.stray += 1;
+            return Ok(());
+        };
+        if self.counts.sent - index > RING as u64 {
+            self.counts.stale += 1;
+            return Ok(());
+        }
+        let slot = &self.ring[index as usize % RING];
+        let audio = &packet[h.payload..];
+        let mut want = slot.dry;
+        self.expect.apply(&mut want);
+        let first = slot.back.is_none();
+        if first && audio.len() == PAYLOAD {
+            self.lane.accept(packet, &mut self.clock)?;
+        }
+        if audio != want {
+            self.counts.wrong += 1;
+            self.counts.unprocessed += u64::from(audio == slot.dry);
+            let differs = audio
+                .chunks(CHANNELS * 3)
+                .zip(want.chunks(CHANNELS * 3))
+                .position(|(a, w)| a != w)
+                .unwrap_or(0);
+            let frame = index * FRAMES as u64 + differs as u64;
+            self.counts.first_wrong = Some(self.counts.first_wrong.map_or(frame, |f| f.min(frame)));
+        }
+        if audio.len() != PAYLOAD {
+            return Ok(()); // not a packet of this run's shape: its place stays empty
+        }
+        if !first {
+            self.counts.duplicated += 1;
+            return Ok(());
+        }
+        let slot = &mut self.ring[index as usize % RING];
+        slot.back = Some(at);
+        self.counts.returned += 1;
+        if slot.due.is_some() {
+            self.counts.late += 1;
+            self.counts.returned_given += 1;
+        }
+        match self.highest {
+            Some(highest) if index < highest => self.counts.reordered += 1,
+            _ => self.highest = Some(index),
+        }
+        Ok(())
+    }
+}
+
+/// A return's samples, as the integers sent.
+pub fn samples(payload: &Payload) -> [i32; SAMPLES] {
+    let s = payload.as_chunks::<3>().0;
+    std::array::from_fn(|i| sample(s[i]))
+}
+
+/// The stream a run's returns are: B's, at `from`, to A.
+pub fn returns(from: std::net::SocketAddrV4) -> Stream {
+    Stream {
+        name: "the box".into(),
+        group: *from.ip(),
+        port: from.port(),
+        channels: CHANNELS,
+        rate: RATE,
+        origin: *from.ip(),
+    }
+}
