@@ -4,7 +4,8 @@ Shared software focused on the protocol in and around the studio: audio over a n
 Dexter family's tools. Begun 2026-12-04 (Warren), with vkro as its first contributor.
 
 **Nothing here is AES67 yet.** What it reads and makes is AES67-shaped: SAP announcements and RTP
-packets of 24-bit audio. There is no PTP clock, and no crate here sends on a network.
+packets of 24-bit audio. There is no PTP clock, and no shared crate here sends on a network;
+the proof of concept's program does.
 
 ## Crates
 
