@@ -116,12 +116,17 @@ B's restarting ends the run, said as such (`Lane` refuses a new SSRC).
 
 ## Pause 1: Warren's runs
 
-Two wired machines, neither of them recording at the time. Build with `cargo build --release`.
-The sprint's session doesn't push, so the second machine gets the binary by copy (`scp` to its
-`~/.local/bin`); on this one, `cargo install --locked --path crates/poc-return --root ~/.local`.
-Hand him the commands exactly, as built; these are their shape.
+Two wired machines, neither of them recording at the time. The sprint's session doesn't push, so
+the second machine gets the binary by copy; it needs the same processor (x86-64) and a glibc of
+2.34 or later. On this one:
 
-On B:
+```sh
+cargo install --locked --path crates/poc-return --root ~/.local
+ssh 192.0.2.2 mkdir -p .local/bin
+scp ~/.local/bin/a67-return 192.0.2.2:.local/bin/
+```
+
+The commands, as built (2026-12-05). On B:
 
 ```sh
 a67-return box --listen 192.0.2.2:5104
@@ -131,29 +136,41 @@ On A, a minute, then an hour:
 
 ```sh
 a67-return send --to 192.0.2.2:5104 --noise --for 1m --lead 100ms
+a67-return send --to 192.0.2.2:5104 --noise --for 1h --lead 100ms
 ```
+
+Each prints its report and keeps it as `a67-return-NNN.txt` in the folder it was run from. An
+interrupt (Ctrl-C) ends a run early, with its report.
 
 Then, if he chooses to listen, with a file of his own converted into a new one:
 
 ```sh
-sox in.wav -t raw -r 48000 -c 2 -e signed-integer -b 24 -L source.s24
-```
-
-```sh
+sox --no-clobber in.wav -t raw -r 48000 -c 2 -e signed-integer -b 24 -L source.s24
 a67-return send --to 192.0.2.2:5104 --file source.s24 --lead 100ms --monitor split | pw-cat --playback --raw --rate 48000 --channels 2 --format s32 --latency 20ms -
 ```
 
-The last line is from `pw-cat`'s help, never run: check how it takes raw audio from a pipe
-without making a sound (for instance into a scratch PipeWire) before handing it over. A firewall
-on either machine would need the port open.
+and the same with `--monitor null`. Both were run on 2026-12-05 into a private PipeWire with a
+null sink, never into a sound card. In `split` the right side is the left inverted: on
+headphones it sounds wide and odd, and on speakers the two partly cancel. To hear the two sides
+in step more plainly, run the box with `--process thru` and add `--expect thru` to `send`.
+
+To see the pairing, name both and announce to one of them, then list there while they run:
+
+```sh
+a67-return box --listen 192.0.2.2:5104 --name box --announce 192.0.2.1:5106    # on B
+a67-return send --to 192.0.2.2:5104 --noise --for 1m --name noise --announce 192.0.2.1:5106    # on A
+a67-return list --listen 192.0.2.1:5106                                        # on A, another terminal
+```
+
+A firewall would need UDP 5104 open on B, and 5106 on A for the list.
 
 **What to look for:** every returned frame exact; lost and late; the least lead; the first and
 last five minutes alike. By ear, in `split`, the two sides together; in `null`, silence.
 
-**The patchbay question to ask him then:** step 7 follows the servers' contract, a change naming
-the version it began from. The family's code for it, `as-serve`, is in `suite-audio-libs`, and a
-suite depending on a suite is open (`PLAN.md`). Use it, or a few lines of the proof's own?
-Claude would write its own for the proof.
+**The patchbay question:** step 7 follows the servers' contract, a change naming the version it
+began from. The family's code for it, `as-serve`, is in `suite-audio-libs`, and a suite
+depending on a suite is open (`PLAN.md`). Use it, or a few lines of the proof's own? Claude
+would write its own for the proof.
 
 ## Step 7: patching
 
@@ -214,3 +231,26 @@ null sink. Noise, `--monitor split`, a lead of 100 ms, 10 s, into
 as fast as it plays ends the run. Seen with `| cat >/dev/null`: with nothing to set a pace, A
 sent about 130,000 packets a second to the box. With the ceiling that run ended after 2099
 packets.
+
+**The commands above, as installed** (2026-12-05), a file converted by `sox` from synthetic
+sound, 6 s, into the same private PipeWire: in `split` the sink's monitor held the source on the
+left, sample for sample, and its inverse on the right (287232 of 288000 frames recorded, again
+without the first 512 and the last 256); in `null` it held nothing but silence. 6000 packets
+back each time, none lost or late, least time to spare 64 ms at a lead of 100 ms.
+
+**Eleven minutes, paired** (2026-12-05, the installed binary), across the two namespaces, a lead
+of 100 ms, with `box --name box --announce` and `send --name noise --announce`: `list` showed
+`noise` and under it its return `box`. All 660000 packets back and exact; none lost, late,
+reordered or duplicated; the box skipped over none. A's own sends fell at most 3.9 ms behind.
+
+| Round trip, ms | Packets | Least | Median | 99th | 99.9th | Greatest |
+|---|---|---|---|---|---|---|
+| whole run | 660000 | 0.01 | 0.02 | 0.02 | 0.03 | 4.83 |
+| first five minutes | 300000 | 0.01 | 0.02 | 0.02 | 0.04 | 4.83 |
+| last five minutes | 300000 | 0.01 | 0.02 | 0.02 | 0.03 | 0.86 |
+
+**Not tried yet:** an hour, two real machines, a sound card, and anything by ear.
+
+**Elsewhere:** vkro's `cargo check` and `takeup` tests pass against this suite, its `Cargo.lock`
+put back as it was. Nothing is pushed.
+
