@@ -1,9 +1,59 @@
-# Plan: what vkro could still contribute
+# Plan
 
-**Next (Warren, 2026-12-04): a proof of concept, `POC.md`** — a return placed by its
-timestamps between two machines, as a sprint. All seven steps built and pushed, 2026-12-05.
-**Still Warren's:** Pause 2's patching run, and of Pause 1's runs a wired one and an hour.
-`POC.md` says where it stands. What follows is apart from it.
+## Where we left off (2026-12-05)
+
+**The proof of concept (`POC.md`): all seven steps built and pushed, CI passing** (`4505d2e`).
+`a67-return` stays in this suite, still not for pinning (Warren, 2026-12-05). vkro pins
+`a67-wire` at `7fad70b`; nothing since asks it to move.
+
+| Run | Where it stands |
+|---|---|
+| a minute and eleven minutes, on one machine and across two network namespaces | passed |
+| patching, on loopback and across the namespaces | passed |
+| a minute between two machines, with Wi-Fi on the path | passed: all 60000 packets exact, round trip 3.25 ms at the median, 44.92 at the greatest |
+| **patching between two machines** (Pause 2) | **to do** |
+| **an hour between two machines** (Pause 1) | **to do** |
+| **the same, wired** (Pause 1) | **to do**, on a day when the wired path can be set up |
+| **listening,** `split` and `null` into a real sound card (Pause 1) | **to do**, if Warren chooses |
+
+### Next: Warren's runs
+
+1. **The second machine gets the new binary.** The one it was given for the Wi-Fi minute can't
+   patch. With no box running on it, copy `~/.local/bin/a67-return` there again (`POC.md`,
+   "Pause 1").
+2. **The patching run:** the commands are in `POC.md`, "Pause 2". The second machine needs UDP
+   5104 and TCP 5105 open, the first UDP 5106 for the list. Look for: neither run ended by a
+   switch, nothing wrong, nothing missing within a take, and the stale change refused. "No
+   return" outside the takes is mostly the time a source wasn't taken.
+3. **The hour:** `send ... --noise --for 1h --lead 100ms` against a box without `--control`.
+   Look at the first and last five minutes.
+4. **Listening,** if wanted: `POC.md`, "Pause 1". Over Wi-Fi, try `--lead 250ms` (Claude's
+   suggestion: the minute's slowest return took 45 ms, and a player took about 38 ms of the
+   lead in the private trial).
+
+### Then, in a session
+
+- Read the reports and write what was seen into `POC.md`, dated, as seen, saying whether Wi-Fi
+  was on the path.
+- With the patching run in, write what was learnt (Pause 2). Commit; push on Warren's word.
+- A change to `a67-wire` also runs vkro's `takeup` tests, and puts its `Cargo.lock` back.
+
+### Not tried
+
+Patching between two machines, an hour, a wired network, a sound card, anything by ear.
+
+### Open, none of it holding the runs up
+
+- Step 7's choices, Claude's, in `POC.md`, "Patching: step 7": no taking nothing again without
+  starting the box again; a source started again has to be taken again; whoever reaches the
+  control port may change what is taken.
+- The crates' `a67-` names, chosen by Claude.
+- A grr lesson was offered at the end of the sprint, and not asked for.
+- "Questions for Warren", below.
+- Bringing this suite into the family (`family.sh` doesn't know it) is already a handoff to a
+  family session, in the family's `HANDOFFS.md`.
+
+## What vkro could still contribute
 
 Written 2026-12-04, at Warren's asking, from vkro's code at `b954f15`. **All of it is optional,
 and nothing here is decided.** vkro is a private tool of the family; its paths are given as
