@@ -1,0 +1,11 @@
+[package]
+name = "a67-send"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Audio on the network, as sent: 24-bit samples encoded and RTP packets made, with a timestamp the caller gives"
+
+[dev-dependencies]
+a67-wire.workspace = true

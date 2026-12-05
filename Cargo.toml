@@ -9,4 +9,5 @@ license = "MIT"
 repository = "https://github.com/verkaro/suite-aes67"
 
 [workspace.dependencies]
+a67-wire = { path = "crates/wire" }
 libc = "0.2"

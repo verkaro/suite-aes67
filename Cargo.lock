@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "a67-send"
+version = "0.1.0"
+dependencies = [
+ "a67-wire",
+]
+
+[[package]]
 name = "a67-wire"
 version = "0.1.0"
 dependencies = [

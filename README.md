@@ -3,14 +3,15 @@
 Shared software focused on the protocol in and around the studio: audio over a network, for the
 Dexter family's tools. Begun 2026-12-04 (Warren), with vkro as its first contributor.
 
-**Nothing here is AES67 yet.** What it reads is AES67-shaped: SAP announcements and RTP packets
-of 24-bit audio. There is no PTP clock, and nothing here announces or sends.
+**Nothing here is AES67 yet.** What it reads and makes is AES67-shaped: SAP announcements and RTP
+packets of 24-bit audio. There is no PTP clock, and no crate here sends on a network.
 
 ## Crates
 
 | Crate | What |
 |---|---|
 | `a67-wire` | Audio on the network, as received |
+| `a67-send` | Audio on the network, as sent |
 
 ### a67-wire
 
@@ -41,6 +42,15 @@ use a67_wire::{SAP, listen_sap};
 // `local` is this machine's address on the audio network.
 let heard = listen_sap(SAP, local, Duration::from_secs(10), &["mix"])?;
 ```
+
+### a67-send
+
+| | |
+|---|---|
+| `l24`, `HIGHEST`, `LOWEST` | one 24-bit sample encoded; one beyond 24 bits is held at the end it passed |
+| `Packer` | one sender's RTP packets made, each at a timestamp the caller gives |
+
+It has no sockets and no clock.
 
 What else vkro could contribute is in `PLAN.md`.
 
