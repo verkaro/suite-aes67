@@ -84,7 +84,8 @@ pub fn announcement(packet: &[u8]) -> Option<Announcement> {
 }
 
 /// Listens at `at` (usually [`SAP`]) on the interface with `local`, for `long`, or until each
-/// of the sessions in `want` has been heard. The latest from each machine of each session.
+/// of the sessions in `want` has been heard. The latest from each machine of each session. With
+/// none wanted, all have been: it returns at once.
 pub fn listen_sap(
     at: (Ipv4Addr, u16),
     local: Ipv4Addr,
