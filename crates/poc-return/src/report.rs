@@ -62,6 +62,10 @@ pub fn least_lead(plan: &Plan, o: &Outcome) -> Option<i64> {
 pub fn verdict(about: &About, o: &Outcome) -> String {
     let c = &o.counts;
     let mut v = String::new();
+    // A run that was never at a pace says nothing of the network.
+    if o.ended == Ended::Unpaced {
+        return "NOT MEASURED: the output set no pace, so the run was ended. Pipe it into a player.".into();
+    }
     if let Ended::Restarted(why) = &o.ended {
         let _ = write!(v, "The run ended early: {why}. Until then: ");
     }
@@ -131,6 +135,7 @@ pub fn render(about: &About, o: &Outcome) -> String {
         Ended::Complete => "its length or its source reached".to_string(),
         Ended::Stopped => "stopped".into(),
         Ended::Restarted(_) => "the box started again".into(),
+        Ended::Unpaced => "the output took audio more than twice as fast as it plays".into(),
         Ended::Closed(why) => format!("the output took no more ({why})"),
     };
     let frames = |packets: u64| packets * FRAMES as u64;

@@ -50,8 +50,9 @@ let heard = listen_sap(SAP, local, Duration::from_secs(10), &["mix"])?;
 |---|---|
 | `l24`, `HIGHEST`, `LOWEST` | one 24-bit sample encoded; one beyond 24 bits is held at the end it passed |
 | `Packer` | one sender's RTP packets made, each at a timestamp the caller gives |
+| `Session` | one stream announced: its SAP packet (RFC 2974) and session description made, and the packet that ends it |
 
-It has no sockets and no clock.
+It has no sockets and no clock: where and when a packet goes are the caller's.
 
 What else vkro could contribute is in `PLAN.md`.
 

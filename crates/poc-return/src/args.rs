@@ -1,40 +1,48 @@
 //! The command line.
 
 use std::io::Write;
-use std::net::{SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use a67_return::audio::Process;
+use a67_return::echo::Announcing;
 use a67_return::monitor::Monitor;
 use a67_return::send::{Ended, Pace, Plan, send};
 use a67_return::source::{QUIET, Source};
-use a67_return::{echo, report, sys};
+use a67_return::{echo, pairing, report, sys};
 
 const HELP: &str = "\
 a67-return: a return placed by its timestamps (a proof of concept, POC.md)
 
-  a67-return box --listen ADDR:PORT [--process invert|thru]
+  a67-return box --listen ADDR:PORT [--process invert|thru] [--name NAME --announce ADDR:PORT]
       B: sends each packet back to where it came from, at its own timestamp, until interrupted.
+      With --announce it announces there each return whose source has a name, as NAME.
 
   a67-return send --to ADDR:PORT (--noise [--seed N] | --file PATH)
                   [--for TIME] [--lead TIME] [--expect invert|thru] [--reports DIR]
-                  [--monitor split|null]
+                  [--monitor split|null] [--name NAME [--announce ADDR:PORT]]
       A: sends audio to the box and holds it against what comes back, until --for, the file's
       end or an interrupt. --lead is how long after sending a frame A plays its dry copy
       (100ms). --file is raw signed 24-bit little-endian stereo at 48 kHz. The report is
       printed, and kept in a new file in --reports (here).
       --monitor writes raw s32 stereo at 48 kHz to standard output, which must be a pipe: its
-      reader sets the pace, and the report goes to standard error. split: dry left, return
+      reader sets the pace (one that takes audio at over twice its speed ends the run), and the
+      report goes to standard error. split: dry left, return
       right, both from the left channel. null: dry and return added. Noise is then -30 dBFS.
+      --name tells the box what the source is called; --announce announces it there as well.
+
+  a67-return list --listen ADDR:PORT [--for TIME]
+      Listens there for announcements (3s), and shows which return is whose.
 
 Times: 100ms, 30s, 1m, 1h. Unicast IPv4 only, for a network you trust.";
 
 #[derive(Debug)]
 pub enum Command {
     Help,
-    Box { listen: SocketAddrV4, process: Process },
+    Box { listen: SocketAddrV4, process: Process, announce: Option<Announcing> },
     Send { plan: Plan, source: Given, reports: PathBuf, monitor: Option<Monitor> },
+    List { listen: SocketAddrV4, long: Duration },
 }
 
 #[derive(Debug)]
@@ -72,6 +80,18 @@ impl Options {
         }
     }
 
+    /// A session's name, one that can be announced.
+    fn name(&mut self) -> Result<Option<String>, String> {
+        let Some(name) = self.value("--name")? else { return Ok(None) };
+        let nowhere = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        pairing::session(&name, *nowhere.ip(), nowhere, 0).announcement()?;
+        Ok(Some(name))
+    }
+
+    fn announce(&mut self) -> Result<Option<SocketAddrV4>, String> {
+        self.value("--announce")?.map(|v| somewhere(&v)).transpose()
+    }
+
     fn done(self) -> Result<(), String> {
         match self.0.first() {
             None => Ok(()),
@@ -85,6 +105,15 @@ pub fn address(text: &str) -> Result<SocketAddrV4, String> {
     let a: SocketAddrV4 = text.parse().map_err(|_| format!("{text}: not an IPv4 ADDR:PORT"))?;
     if a.ip().is_multicast() || a.ip().is_broadcast() {
         return Err(format!("{text}: one machine's address, not a group or a broadcast"));
+    }
+    Ok(a)
+}
+
+/// An address and port that something can be sent to.
+fn somewhere(text: &str) -> Result<SocketAddrV4, String> {
+    let a = address(text)?;
+    if a.ip().is_unspecified() || a.port() == 0 {
+        return Err(format!("{a}: nowhere to send to"));
     }
     Ok(a)
 }
@@ -112,13 +141,28 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command, String
         return Ok(Command::Help);
     }
     let command = match name.as_str() {
-        "box" => Command::Box { listen: address(&o.needed("--listen")?)?, process: o.process("--process")? },
+        "box" => {
+            let listen = address(&o.needed("--listen")?)?;
+            let process = o.process("--process")?;
+            let announce = match (o.name()?, o.announce()?) {
+                (Some(name), Some(to)) => Some(Announcing { name, to }),
+                (None, None) => None,
+                _ => return Err("the box announces with both --name and --announce".into()),
+            };
+            Command::Box { listen, process, announce }
+        }
+        "list" => {
+            let listen = address(&o.needed("--listen")?)?;
+            let long = o.value("--for")?.map_or(Ok(Duration::from_secs(3)), |v| time(&v))?;
+            Command::List { listen, long }
+        }
         "send" => {
-            let to = address(&o.needed("--to")?)?;
-            if to.ip().is_unspecified() || to.port() == 0 {
-                return Err(format!("{to}: nowhere to send to"));
+            let mut plan = Plan::new(somewhere(&o.needed("--to")?)?);
+            plan.name = o.name()?;
+            plan.announce = o.announce()?;
+            if plan.announce.is_some() && plan.name.is_none() {
+                return Err("--announce needs --name, what the source is called".into());
             }
-            let mut plan = Plan::new(to);
             if let Some(v) = o.value("--lead")? {
                 plan.lead = time(&v)?;
             }
@@ -156,14 +200,25 @@ impl Command {
     pub fn run(self) -> Result<(), String> {
         match self {
             Command::Help => println!("{HELP}"),
-            Command::Box { listen, process } => {
+            Command::Box { listen, process, announce } => {
                 let socket = UdpSocket::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
                 let at = socket.local_addr().map_err(|e| e.to_string())?;
                 let stop = sys::on_interrupt();
                 eprintln!("box: listening on {at}, process {}", process.name());
-                echo::serve(&socket, process, stop, &mut |line| eprintln!("box: {line}"))?;
+                if let Some(a) = &announce {
+                    eprintln!("box: announcing returns to {} as \"{}\"", a.to, a.name);
+                }
+                echo::serve(&socket, process, announce.as_ref(), stop, &mut |line| eprintln!("box: {line}"))?;
             }
             Command::Send { plan, source, reports, monitor } => run_send(&plan, source, &reports, monitor)?,
+            Command::List { listen, long } => {
+                let socket = UdpSocket::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+                let heard = pairing::listen(&socket, long, sys::on_interrupt())?;
+                if heard.is_empty() {
+                    println!("nothing announced to {listen} in {} s", long.as_secs_f64());
+                }
+                print!("{}", heard.list());
+            }
         }
         Ok(())
     }
@@ -203,6 +258,10 @@ fn run_send(plan: &Plan, source: Given, reports: &Path, monitor: Option<Monitor>
     file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     match outcome.ended {
         Ended::Restarted(why) => Err(why),
+        Ended::Unpaced => {
+            Err("the output takes audio faster than it plays: pipe it into a player, which sets the pace"
+                .into())
+        }
         _ => Ok(()),
     }
 }
@@ -228,7 +287,10 @@ mod tests {
 
     #[test]
     fn the_commands_of_the_proof_are_read() {
-        let Ok(Command::Box { listen, process }) = parse("box --listen 192.0.2.2:5104") else { panic!() };
+        let Ok(Command::Box { listen, process, announce: None }) = parse("box --listen 192.0.2.2:5104")
+        else {
+            panic!()
+        };
         assert_eq!((listen.to_string().as_str(), process), ("192.0.2.2:5104", Process::Invert));
         let Ok(Command::Send { plan, source: Given::Noise { seed: 1 }, .. }) =
             parse("send --to 192.0.2.2:5104 --noise --for 1m --lead 100ms")
@@ -240,6 +302,24 @@ mod tests {
             parse("send --to 192.0.2.2:5104 --file source.s24"),
             Ok(Command::Send { source: Given::File(_), .. })
         ));
+    }
+
+    #[test]
+    fn the_pairing_is_asked_for() {
+        let Ok(Command::Box { announce: Some(a), .. }) =
+            parse("box --listen 192.0.2.2:5104 --name box --announce 192.0.2.1:5106")
+        else {
+            panic!()
+        };
+        assert_eq!((a.name.as_str(), a.to.port()), ("box", 5106));
+        let Ok(Command::Send { plan, .. }) =
+            parse("send --to 192.0.2.2:5104 --noise --name drums --announce 192.0.2.1:5106")
+        else {
+            panic!()
+        };
+        assert_eq!((plan.name.as_deref(), plan.announce.map(|a| a.port())), (Some("drums"), Some(5106)));
+        let Ok(Command::List { long, .. }) = parse("list --listen 192.0.2.1:5106") else { panic!() };
+        assert_eq!(long, Duration::from_secs(3));
     }
 
     #[test]
@@ -255,6 +335,12 @@ mod tests {
             "send --to 192.0.2.2:5104 --noise --loudly",
             "box --listen 192.0.2.2:5104 --process reverb",
             "play",
+            "box --listen 192.0.2.2:5104 --name box",
+            "box --listen 192.0.2.2:5104 --name box --announce 239.255.255.255:9875",
+            "send --to 192.0.2.2:5104 --noise --announce 192.0.2.1:5106",
+            "send --to 192.0.2.2:5104 --noise --name drums --announce 239.255.255.255:9875",
+            "list",
+            "list --listen 239.255.255.255:9875",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

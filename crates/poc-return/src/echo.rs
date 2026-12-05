@@ -1,28 +1,56 @@
 //! B: every packet processed and sent back to the address and port it came from, with the
 //! timestamp it came with, under B's own SSRC and sequence numbers. B has no clock: what arrives
 //! is all that moves it, and with nothing kept between packets it waits to reorder nothing.
+//!
+//! A source that has said what it's called, by an announcement from the address its audio comes
+//! from, has its return announced ([`crate::pairing`]).
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use a67_send::Packer;
-use a67_wire::{Count, header};
+use a67_send::{Packer, Session};
+use a67_wire::{Count, announcement, header};
 
 use crate::audio::{CHANNELS, PAYLOAD_TYPE, Process};
+use crate::pairing::{self, EVERY};
 use crate::sys;
 
-/// A source this long without a packet has stopped, and what it sent is said.
+/// A source this long without a packet or an announcement has stopped, and what it sent is said.
 const QUIET: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
+/// What B calls its returns, and where it announces them.
+#[derive(Debug, Clone)]
+pub struct Announcing {
+    pub name: String,
+    pub to: SocketAddrV4,
+}
+
 struct Source {
     count: Count,
+    /// When anything last came from it.
+    heard: Instant,
+    /// What it calls itself, if it has said.
+    name: Option<String>,
+    /// Its return's session number.
+    id: u32,
+    /// Its return as last announced, and when.
+    announced: Option<(Session, Instant)>,
 }
 
 impl Source {
+    fn new() -> Source {
+        Source {
+            count: Count::default(),
+            heard: Instant::now(),
+            name: None,
+            id: sys::chance(),
+            announced: None,
+        }
+    }
+
     fn summary(&self, from: SocketAddr) -> String {
         let c = &self.count;
         format!(
@@ -33,10 +61,67 @@ impl Source {
     }
 }
 
-/// Serves on `socket` until `stop`, saying through `say` who comes and goes.
+/// The address a packet to `to` goes from, when the socket's own doesn't say.
+fn from_here(socket: &UdpSocket, to: SocketAddr) -> Option<Ipv4Addr> {
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(a) if !a.is_unspecified() => Some(a),
+        _ => {
+            let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+            probe.connect(to).ok()?;
+            match probe.local_addr().ok()?.ip() {
+                IpAddr::V4(a) => Some(a),
+                IpAddr::V6(_) => None,
+            }
+        }
+    }
+}
+
+/// B's side of the pairing: a source's return announced while the source has a name and has sent
+/// audio, and said to have ended when that stops being so.
+struct Announcer<'a> {
+    socket: &'a UdpSocket,
+    to: Option<&'a Announcing>,
+    failed: bool,
+}
+
+impl Announcer<'_> {
+    fn send(&mut self, packet: Result<Vec<u8>, String>, say: &mut dyn FnMut(&str)) {
+        let Some(a) = self.to else { return };
+        let sent = packet.and_then(|p| self.socket.send_to(&p, a.to).map_err(|e| e.to_string()));
+        if let Err(e) = sent
+            && !std::mem::replace(&mut self.failed, true)
+        {
+            say(&format!("announcing to {}: {e} (said once)", a.to));
+        }
+    }
+
+    /// Announces the return to `from`, if it's due.
+    fn keep(&mut self, from: SocketAddr, source: &mut Source, say: &mut dyn FnMut(&str)) {
+        let (Some(a), SocketAddr::V4(to)) = (self.to, from) else { return };
+        if source.announced.as_ref().is_some_and(|(_, at)| at.elapsed() < EVERY) {
+            return;
+        }
+        let Some(name) = source.name.as_deref().filter(|_| source.count.packets > 0) else { return };
+        let Some(here) = from_here(self.socket, from) else { return };
+        let mut session = pairing::session(&a.name, here, to, source.id);
+        session.attributes.push(pairing::return_of(*to.ip(), name));
+        self.send(session.announcement(), say);
+        source.announced = Some((session, Instant::now()));
+    }
+
+    fn end(&mut self, source: &mut Source, say: &mut dyn FnMut(&str)) {
+        if let Some((session, _)) = source.announced.take() {
+            self.send(session.deletion(), say);
+        }
+    }
+}
+
+/// Serves on `socket` until `stop`, saying through `say` who comes and goes, and announcing each
+/// return as `announce` says.
 pub fn serve(
     socket: &UdpSocket,
     process: Process,
+    announce: Option<&Announcing>,
     stop: &AtomicBool,
     say: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
@@ -44,6 +129,7 @@ pub fn serve(
     socket.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
     let mut packer = Packer::new(PAYLOAD_TYPE, sys::chance(), sys::chance() as u16);
     let mut sources: HashMap<SocketAddr, Source> = HashMap::new();
+    let mut announcer = Announcer { socket, to: announce, failed: false };
     let (mut buf, mut audio, mut out) = ([0u8; 2048], Vec::new(), Vec::new());
     let mut swept = Instant::now();
     let mut failed = false;
@@ -55,11 +141,13 @@ pub fn serve(
                 if let Some(h) = header(packet)
                     && h.ssrc != packer.ssrc()
                 {
-                    let source = sources.entry(from).or_insert_with(|| {
-                        say(&format!("taking from {from}"));
-                        Source::default()
-                    });
-                    source.count.packet(packet, CHANNELS, Instant::now());
+                    let source = sources.entry(from).or_insert_with(Source::new);
+                    if source.count.packets == 0 {
+                        let name = source.name.as_ref().map_or(String::new(), |n| format!(", \"{n}\""));
+                        say(&format!("taking from {from}{name}"));
+                    }
+                    source.heard = Instant::now();
+                    source.count.packet(packet, CHANNELS, source.heard);
                     let payload = &packet[h.payload..];
                     if !payload.is_empty() && payload.len().is_multiple_of(CHANNELS * 3) {
                         audio.clear();
@@ -71,6 +159,18 @@ pub fn serve(
                         {
                             say(&format!("sending to {from}: {e} (said once)"));
                         }
+                    }
+                    // After the audio, which waits for nothing.
+                    announcer.keep(from, source, say);
+                } else if let Some(a) = announcement(packet) {
+                    if !a.deleted {
+                        let source = sources.entry(from).or_insert_with(Source::new);
+                        source.heard = Instant::now();
+                        source.name = Some(a.name);
+                        announcer.keep(from, source, say);
+                    } else if let Some(source) = sources.get_mut(&from) {
+                        source.name = None;
+                        announcer.end(source, say);
                     }
                 }
             }
@@ -84,16 +184,22 @@ pub fn serve(
         if swept.elapsed() >= Duration::from_millis(100) {
             swept = Instant::now();
             sources.retain(|&from, s| {
-                let quiet = s.count.last.is_none_or(|at| at.elapsed() >= QUIET);
+                let quiet = s.heard.elapsed() >= QUIET;
                 if quiet {
-                    say(&s.summary(from));
+                    announcer.end(s, say);
+                    if s.count.packets > 0 {
+                        say(&s.summary(from));
+                    }
                 }
                 !quiet
             });
         }
     }
-    for (&from, s) in &sources {
-        say(&s.summary(from));
+    for (&from, s) in &mut sources {
+        announcer.end(s, say);
+        if s.count.packets > 0 {
+            say(&s.summary(from));
+        }
     }
     Ok(())
 }

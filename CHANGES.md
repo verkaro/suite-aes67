@@ -3,6 +3,12 @@
 What changed in an interface or a behaviour, newest first: a line for each, naming the crate and
 what a tool has to do about it. Read it before moving a pin.
 
+## 2026-12-05
+
+- `a67-send`: added `Session`, a stream's SAP announcement and deletion made. Nothing to move.
+- `a67-return` (not for pinning): `box --name --announce`, `send --name --announce` and `list`.
+  `echo::serve` takes what to announce.
+
 ## 2026-12-04
 
 - `a67-return` (`crates/poc-return`): new, the proof of concept in `POC.md`, with `box` and

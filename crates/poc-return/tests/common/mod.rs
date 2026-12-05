@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use a67_return::audio::Process;
-use a67_return::echo;
+use a67_return::echo::{self, Announcing};
 use a67_return::run::Given;
 use a67_return::send::{Outcome, Plan, send};
 use a67_return::source::Source;
@@ -38,10 +38,16 @@ impl Box_ {
     }
 
     pub fn on(socket: UdpSocket, process: Process) -> Box_ {
+        Box_::announcing(socket, process, None)
+    }
+
+    pub fn announcing(socket: UdpSocket, process: Process, announce: Option<Announcing>) -> Box_ {
         let at = v4(&socket);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let thread = thread::spawn(move || echo::serve(&socket, process, &stopped, &mut |_| {}).unwrap());
+        let thread = thread::spawn(move || {
+            echo::serve(&socket, process, announce.as_ref(), &stopped, &mut |_| {}).unwrap()
+        });
         Box_ { at, stop, thread: Some(thread) }
     }
 

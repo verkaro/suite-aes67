@@ -172,7 +172,7 @@ network only, and bound to the address given.
 
 ## What was seen
 
-**2026-12-04, the sprint.** Steps 1 to 5 built and passing.
+**2026-12-04 and 05, the sprint.** Steps 1 to 6 built and passing, to Pause 1.
 
 **The measuring run** (step 4), release build, noise at full scale, a lead of 100 ms, a minute
 each, on one machine (Linux 6.12, a PREEMPT_RT kernel; no realtime priority asked for). Round
@@ -199,3 +199,18 @@ null sink. Noise, `--monitor split`, a lead of 100 ms, 10 s, into
 - 10000 packets back, none lost or late; **least time to spare 61.7 ms**, so the player's chunks
   and the pipe took about 38 ms of the lead. The pipe held 4096 bytes.
 - **Not seen:** a sound card, its clock leading, or anything heard.
+
+**Pairing** (step 6). How it was decided, Claude's choices, to be changed if Warren likes:
+
+- A sends its announcement to B as well, from the address and port its audio comes from. That is
+  how B learns what a source is called. B tells the two apart by the packet's own first bytes.
+- `send --name NAME [--announce ADDR:PORT]`, `box --name NAME --announce ADDR:PORT`,
+  `list --listen ADDR:PORT`. The line in the return's description is
+  `a=a67-return-of:<source's address> <source's session name>`.
+- Announced each second, far oftener than SAP's usual, and ended with a deletion. A source with
+  no name has no return announced.
+
+**Added in the sprint, not in the plan:** a monitoring output that takes audio more than twice
+as fast as it plays ends the run. Seen with `| cat >/dev/null`: with nothing to set a pace, A
+sent about 130,000 packets a second to the box. With the ceiling that run ended after 2099
+packets.

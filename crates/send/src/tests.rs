@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use a67_wire::{Clock, Lane, Out, Stream, header};
 
-use crate::{HIGHEST, LOWEST, Packer, l24};
+use crate::{HIGHEST, LOWEST, Packer, Session, l24};
 
 #[test]
 fn every_24_bit_sample_comes_back() {
@@ -72,4 +72,48 @@ fn encoded_samples_are_carried_as_they_are() {
     a.packet(48, &[1, -1], &mut one);
     b.packet_l24(48, &[0, 0, 1, 0xff, 0xff, 0xff], &mut two);
     assert_eq!(one, two);
+}
+
+fn session() -> Session {
+    Session {
+        name: "a pair".into(),
+        origin: Ipv4Addr::new(192, 0, 2, 1),
+        to: "192.0.2.2:5104".parse().unwrap(),
+        payload_type: 96,
+        rate: 48000,
+        channels: 2,
+        id: 7,
+        version: 1,
+        attributes: vec!["ptime:1".into()],
+    }
+}
+
+#[test]
+fn an_announcement_is_read_back() {
+    for (packet, deleted) in [(session().announcement(), false), (session().deletion(), true)] {
+        let packet = packet.unwrap();
+        let a = a67_wire::announcement(&packet).unwrap();
+        assert_eq!((a.name.as_str(), a.deleted), ("a pair", deleted));
+        assert_eq!(a.origin, Some(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!((a.group, a.port), (Some(Ipv4Addr::new(192, 0, 2, 2)), Some(5104)));
+        assert_eq!((a.encoding.as_deref(), a.rate, a.channels), (Some("L24"), Some(48000), Some(2)));
+        assert_eq!(a.attributes, ["rtpmap:96 L24/48000/2", "ptime:1"]);
+        // Not to be taken for audio.
+        assert_eq!(header(&packet), None);
+    }
+    let mut changed = session();
+    changed.version = 2;
+    assert_ne!(changed.announcement().unwrap()[2..4], session().announcement().unwrap()[2..4]);
+}
+
+#[test]
+fn what_would_break_a_description_is_refused() {
+    for name in ["", "two\r\nlines", &"x".repeat(201)] {
+        let mut s = session();
+        s.name = name.into();
+        assert!(s.announcement().is_err(), "{name:?}");
+    }
+    let mut s = session();
+    s.attributes = vec!["one\nm=audio 1 RTP/AVP 0".into()];
+    assert!(s.announcement().is_err());
 }

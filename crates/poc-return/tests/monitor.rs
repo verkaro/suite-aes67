@@ -185,6 +185,22 @@ fn a_player_that_goes_away_ends_the_run_with_its_report() {
 }
 
 #[test]
+fn a_reader_that_keeps_no_pace_ends_the_run_before_much_is_sent() {
+    let the_box = Box_::start(Process::Invert);
+    let (mut child, dir) = sending(the_box.at, "null", "1m", "100ms", "flood");
+    let mut audio = child.stdout.take().unwrap();
+    // As fast as it comes, to the end of it.
+    let taking = thread::spawn(move || std::io::copy(&mut audio, &mut std::io::sink()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    let taken = taking.join().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("the output set no pace"), "{said}");
+    assert!(taken <= 4000 * BYTES as u64, "{taken}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn monitoring_into_what_takes_audio_at_no_pace_is_refused() {
     let out = Command::new(env!("CARGO_BIN_EXE_a67-return"))
         .args(["send", "--to", "127.0.0.1:9", "--noise", "--for", "1s", "--monitor", "null"])
