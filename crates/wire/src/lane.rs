@@ -80,6 +80,8 @@ pub struct Lane {
     out: u64,
     /// Whether the last frames given out were silence, so that one gap isn't counted twice.
     silent: bool,
+    /// Whether the next packet is expected from a new sender, after however long.
+    renewed: bool,
 }
 
 impl Lane {
@@ -101,6 +103,7 @@ impl Lane {
             malformed: 0,
             out: 0,
             silent: false,
+            renewed: false,
         }
     }
 
@@ -121,6 +124,7 @@ impl Lane {
             return Err(format!("{}'s sender started again (a new SSRC)", self.stream.name));
         }
         self.ssrc = Some(h.ssrc);
+        let renewed = std::mem::take(&mut self.renewed);
         let at = match (self.last, clock.0) {
             (Some((t, e)), _) | (None, Some((t, e))) => {
                 e.wrapping_add_signed(h.timestamp.wrapping_sub(t) as i32 as i64)
@@ -130,7 +134,7 @@ impl Lane {
                 ORIGIN
             }
         };
-        if self.last.is_some() && at.abs_diff(self.newest) > jump(self.stream.rate) {
+        if self.last.is_some() && !renewed && at.abs_diff(self.newest) > jump(self.stream.rate) {
             return Err(format!("{}'s timestamps jumped: its sender started again", self.stream.name));
         }
         self.last = Some((h.timestamp, at));
@@ -151,6 +155,15 @@ impl Lane {
         }
         self.pending.insert(at, frames);
         Ok(())
+    }
+
+    /// Lets the next packet's sender be a new one: its SSRC is taken for the stream's, and
+    /// however long it has been, that isn't taken for a restart. Places, and what is waiting to
+    /// be given out, are kept. For a receiver that has reason to expect it; the timestamps must
+    /// still be on the same base, and within half their circle of the last.
+    pub fn new_sender(&mut self) {
+        self.ssrc = None;
+        self.renewed = true;
     }
 
     /// How far its newest packet reaches past the take's start, in frames.

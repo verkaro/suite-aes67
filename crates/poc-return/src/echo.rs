@@ -4,11 +4,16 @@
 //!
 //! A source that has said what it's called, by an announcement from the address its audio comes
 //! from, has its return announced ([`crate::pairing`]).
+//!
+//! With a control port ([`crate::patch`]) only the source taken gets a return, under a new SSRC
+//! at each change.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use a67_send::{Packer, Session};
@@ -16,6 +21,7 @@ use a67_wire::{Count, announcement, header};
 
 use crate::audio::{CHANNELS, PAYLOAD_TYPE, Process};
 use crate::pairing::{self, EVERY};
+use crate::patch::{self, Patch};
 use crate::sys;
 
 /// A source this long without a packet or an announcement has stopped, and what it sent is said.
@@ -117,24 +123,85 @@ impl Announcer<'_> {
 }
 
 /// Serves on `socket` until `stop`, saying through `say` who comes and goes, and announcing each
-/// return as `announce` says.
+/// return as `announce` says. With a `control` port, what is taken is changed there.
 pub fn serve(
     socket: &UdpSocket,
     process: Process,
     announce: Option<&Announcing>,
+    control: Option<&TcpListener>,
+    stop: &AtomicBool,
+    say: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    // A version of four figures to begin with: easy to type, and seldom the one before a restart.
+    let patch = control.map(|_| Mutex::new(Patch::new(u64::from(1000 + sys::chance() % 9000), sys::date())));
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let port = match (control, &patch) {
+            (Some(listener), Some(patch)) => {
+                let done = &done;
+                Some(scope.spawn(move || patch::serve(listener, patch, done)))
+            }
+            _ => None,
+        };
+        let echoed = echo(socket, process, announce, patch.as_ref(), stop, say);
+        done.store(true, Ordering::SeqCst);
+        let kept = port.map_or(Ok(()), |p| p.join().expect("the control port panicked"));
+        echoed.and(kept)
+    })
+}
+
+/// A new sender of returns: another SSRC than `before`.
+fn packer(before: Option<u32>) -> Packer {
+    let mut ssrc = sys::chance();
+    while Some(ssrc) == before {
+        ssrc = sys::chance();
+    }
+    Packer::new(PAYLOAD_TYPE, ssrc, sys::chance() as u16)
+}
+
+fn locked(patch: &Mutex<Patch>) -> MutexGuard<'_, Patch> {
+    patch.lock().expect("the control port panicked")
+}
+
+fn echo(
+    socket: &UdpSocket,
+    process: Process,
+    announce: Option<&Announcing>,
+    patch: Option<&Mutex<Patch>>,
     stop: &AtomicBool,
     say: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     sys::room(socket);
     socket.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
-    let mut packer = Packer::new(PAYLOAD_TYPE, sys::chance(), sys::chance() as u16);
+    let mut packer = self::packer(None);
+    // With a patch: its version as last acted on, and where the source it takes is.
+    let mut version = patch.map(|p| locked(p).version());
+    let mut taken: Option<SocketAddr> = None;
     let mut sources: HashMap<SocketAddr, Source> = HashMap::new();
     let mut announcer = Announcer { socket, to: announce, failed: false };
     let (mut buf, mut audio, mut out) = ([0u8; 2048], Vec::new(), Vec::new());
     let mut swept = Instant::now();
     let mut failed = false;
     while !stop.load(Ordering::SeqCst) {
-        match socket.recv_from(&mut buf) {
+        let received = socket.recv_from(&mut buf);
+        // A change made at the control port is acted on before anything else is sent.
+        let change = patch.and_then(|patch| {
+            let p = locked(patch);
+            (version != Some(p.version())).then(|| (p.version(), p.takes(), p.taken().map(|t| t.at)))
+        });
+        if let Some((now, takes, at)) = change {
+            (version, taken) = (Some(now), at);
+            say(&format!("version {now}: {takes}"));
+            packer = self::packer(Some(packer.ssrc()));
+            for (&from, source) in &mut sources {
+                announcer.end(source, say);
+                source.id = sys::chance();
+                if taken == Some(from) {
+                    announcer.keep(from, source, say);
+                }
+            }
+        }
+        match received {
             Ok((n, from)) => {
                 let packet = &buf[..n];
                 // Its own packets sent back to it would go round for ever.
@@ -144,12 +211,17 @@ pub fn serve(
                     let source = sources.entry(from).or_insert_with(Source::new);
                     if source.count.packets == 0 {
                         let name = source.name.as_ref().map_or(String::new(), |n| format!(", \"{n}\""));
-                        say(&format!("taking from {from}{name}"));
+                        let hears = if patch.is_some() { "hearing" } else { "taking from" };
+                        say(&format!("{hears} {from}{name}"));
+                        if let Some(patch) = patch {
+                            locked(patch).hear(from, source.name.as_deref());
+                        }
                     }
                     source.heard = Instant::now();
                     source.count.packet(packet, CHANNELS, source.heard);
                     let payload = &packet[h.payload..];
-                    if !payload.is_empty() && payload.len().is_multiple_of(CHANNELS * 3) {
+                    let wanted = patch.is_none() || taken == Some(from);
+                    if wanted && !payload.is_empty() && payload.len().is_multiple_of(CHANNELS * 3) {
                         audio.clear();
                         audio.extend_from_slice(payload);
                         process.apply(&mut audio);
@@ -161,16 +233,26 @@ pub fn serve(
                         }
                     }
                     // After the audio, which waits for nothing.
-                    announcer.keep(from, source, say);
+                    if wanted {
+                        announcer.keep(from, source, say);
+                    }
                 } else if let Some(a) = announcement(packet) {
                     if !a.deleted {
                         let source = sources.entry(from).or_insert_with(Source::new);
                         source.heard = Instant::now();
-                        source.name = Some(a.name);
-                        announcer.keep(from, source, say);
+                        source.name = Some(patch::shown(&a.name));
+                        if let Some(patch) = patch {
+                            locked(patch).hear(from, source.name.as_deref());
+                        }
+                        if patch.is_none() || taken == Some(from) {
+                            announcer.keep(from, source, say);
+                        }
                     } else if let Some(source) = sources.get_mut(&from) {
                         source.name = None;
                         announcer.end(source, say);
+                        if let Some(patch) = patch {
+                            locked(patch).hear(from, None);
+                        }
                     }
                 }
             }
@@ -189,6 +271,9 @@ pub fn serve(
                     announcer.end(s, say);
                     if s.count.packets > 0 {
                         say(&s.summary(from));
+                    }
+                    if let Some(patch) = patch {
+                        locked(patch).lose(from);
                     }
                 }
                 !quiet

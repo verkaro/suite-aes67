@@ -24,7 +24,7 @@ the proof of concept's program does.
 | `header`, `Header`, `l24` | an RTP header (RFC 3550), and one 24-bit sample |
 | `Count` | a stream's packets counted: lost and late by sequence number, the longest wait, each channel's peak |
 | `join`, `Stream`, `Probe` | a multicast group joined, sharing its port; streams counted on a thread each |
-| `Lane`, `Clock`, `Out`, `window` | one stream's samples put in place by RTP timestamp, a lost packet as silence in its place; given out as the window allows (`drain`), or up to a place at once (`drain_to`) |
+| `Lane`, `Clock`, `Out`, `window` | one stream's samples put in place by RTP timestamp, a lost packet as silence in its place; given out as the window allows (`drain`), or up to a place at once (`drain_to`); a new SSRC taken when it's expected (`new_sender`) |
 
 **What it reads, and what it doesn't:**
 

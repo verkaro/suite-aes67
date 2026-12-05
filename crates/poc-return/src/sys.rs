@@ -18,6 +18,20 @@ pub fn chance() -> u32 {
     (splitmix(&mut state) >> 32) as u32
 }
 
+/// Who is at this command, for a change to be credited to: the login and this machine's name.
+/// A claim, not proof.
+pub fn who() -> String {
+    let user = std::env::var("USER").unwrap_or_else(|_| "someone".into());
+    let mut name = [0u8; 256];
+    // SAFETY: `gethostname` writes at most the length given into the buffer.
+    let ok = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) } == 0;
+    let end = name.iter().position(|&b| b == 0).unwrap_or(0);
+    match (ok, end) {
+        (true, 1..) => format!("{user}@{}", String::from_utf8_lossy(&name[..end])),
+        _ => format!("{user}@somewhere"),
+    }
+}
+
 /// The date and time here, now, as a report gives it.
 pub fn date() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as libc::time_t);

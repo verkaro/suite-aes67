@@ -1,7 +1,7 @@
 //! The command line.
 
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,18 +10,20 @@ use a67_return::echo::Announcing;
 use a67_return::monitor::Monitor;
 use a67_return::send::{Ended, Pace, Plan, send};
 use a67_return::source::{QUIET, Source};
-use a67_return::{echo, pairing, report, sys};
+use a67_return::{echo, pairing, patch, report, sys};
 
 const HELP: &str = "\
 a67-return: a return placed by its timestamps (a proof of concept, POC.md)
 
   a67-return box --listen ADDR:PORT [--process invert|thru] [--name NAME --announce ADDR:PORT]
+                 [--control ADDR:PORT]
       B: sends each packet back to where it came from, at its own timestamp, until interrupted.
       With --announce it announces there each return whose source has a name, as NAME.
+      With --control it takes nothing until told there, and then one source at a time.
 
   a67-return send --to ADDR:PORT (--noise [--seed N] | --file PATH)
                   [--for TIME] [--lead TIME] [--expect invert|thru] [--reports DIR]
-                  [--monitor split|null] [--name NAME [--announce ADDR:PORT]]
+                  [--monitor split|null] [--name NAME [--announce ADDR:PORT]] [--patched]
       A: sends audio to the box and holds it against what comes back, until --for, the file's
       end or an interrupt. --lead is how long after sending a frame A plays its dry copy
       (100ms). --file is raw signed 24-bit little-endian stereo at 48 kHz. The report is
@@ -31,6 +33,10 @@ a67-return: a return placed by its timestamps (a proof of concept, POC.md)
       report goes to standard error. split: dry left, return
       right, both from the left channel. null: dry and return added. Noise is then -30 dBFS.
       --name tells the box what the source is called; --announce announces it there as well.
+      --patched: the box has a control port, and may take this source and drop it.
+
+  a67-return patch --control ADDR:PORT [--take NAME --since VERSION]
+      Looks at what the box takes, or changes it, naming the version the change began from.
 
   a67-return list --listen ADDR:PORT [--for TIME]
       Listens there for announcements (3s), and shows which return is whose.
@@ -40,9 +46,26 @@ Times: 100ms, 30s, 1m, 1h. Unicast IPv4 only, for a network you trust.";
 #[derive(Debug)]
 pub enum Command {
     Help,
-    Box { listen: SocketAddrV4, process: Process, announce: Option<Announcing> },
-    Send { plan: Plan, source: Given, reports: PathBuf, monitor: Option<Monitor> },
-    List { listen: SocketAddrV4, long: Duration },
+    Box {
+        listen: SocketAddrV4,
+        process: Process,
+        announce: Option<Announcing>,
+        control: Option<SocketAddrV4>,
+    },
+    Patch {
+        control: SocketAddrV4,
+        take: Option<(String, u64)>,
+    },
+    Send {
+        plan: Plan,
+        source: Given,
+        reports: PathBuf,
+        monitor: Option<Monitor>,
+    },
+    List {
+        listen: SocketAddrV4,
+        long: Duration,
+    },
 }
 
 #[derive(Debug)]
@@ -118,6 +141,16 @@ fn somewhere(text: &str) -> Result<SocketAddrV4, String> {
     Ok(a)
 }
 
+/// An address to open the control port at: one of this machine's, said, so that it is open there
+/// and nowhere else.
+fn bound(text: &str) -> Result<SocketAddrV4, String> {
+    let a = address(text)?;
+    if a.ip().is_unspecified() {
+        return Err(format!("{text}: the control port is bound to one address, not to all"));
+    }
+    Ok(a)
+}
+
 /// A time as given: a number and `ms`, `s`, `m` or `h`.
 pub fn time(text: &str) -> Result<Duration, String> {
     let bad = || format!("{text}: not a time such as 100ms, 30s, 1m or 1h");
@@ -149,7 +182,17 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command, String
                 (None, None) => None,
                 _ => return Err("the box announces with both --name and --announce".into()),
             };
-            Command::Box { listen, process, announce }
+            let control = o.value("--control")?.map(|v| bound(&v)).transpose()?;
+            Command::Box { listen, process, announce, control }
+        }
+        "patch" => {
+            let control = somewhere(&o.needed("--control")?)?;
+            let take = match (o.value("--take")?, o.value("--since")?) {
+                (Some(name), Some(v)) => Some((name, v.parse().map_err(|_| format!("{v}: not a version"))?)),
+                (None, None) => None,
+                _ => return Err("a change is --take NAME --since VERSION, the version it began from".into()),
+            };
+            Command::Patch { control, take }
         }
         "list" => {
             let listen = address(&o.needed("--listen")?)?;
@@ -158,6 +201,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command, String
         }
         "send" => {
             let mut plan = Plan::new(somewhere(&o.needed("--to")?)?);
+            plan.patched = o.flag("--patched");
             plan.name = o.name()?;
             plan.announce = o.announce()?;
             if plan.announce.is_some() && plan.name.is_none() {
@@ -200,17 +244,34 @@ impl Command {
     pub fn run(self) -> Result<(), String> {
         match self {
             Command::Help => println!("{HELP}"),
-            Command::Box { listen, process, announce } => {
+            Command::Box { listen, process, announce, control } => {
                 let socket = UdpSocket::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
                 let at = socket.local_addr().map_err(|e| e.to_string())?;
+                // Both ports are open before the box says it is listening.
+                let control = control
+                    .map(|at| {
+                        let port = TcpListener::bind(at).map_err(|e| format!("{at}: {e}"))?;
+                        let at = port.local_addr().map_err(|e| e.to_string())?;
+                        Ok::<_, String>((port, at))
+                    })
+                    .transpose()?;
                 let stop = sys::on_interrupt();
                 eprintln!("box: listening on {at}, process {}", process.name());
                 if let Some(a) = &announce {
                     eprintln!("box: announcing returns to {} as \"{}\"", a.to, a.name);
                 }
-                echo::serve(&socket, process, announce.as_ref(), stop, &mut |line| eprintln!("box: {line}"))?;
+                if let Some((_, at)) = &control {
+                    eprintln!("box: patched at {at}; taking nothing until told");
+                }
+                let control = control.map(|(port, _)| port);
+                let (announce, control) = (announce.as_ref(), control.as_ref());
+                echo::serve(&socket, process, announce, control, stop, &mut |line| eprintln!("box: {line}"))?;
             }
             Command::Send { plan, source, reports, monitor } => run_send(&plan, source, &reports, monitor)?,
+            Command::Patch { control, take } => {
+                let take = take.as_ref().map(|(name, since)| (name.as_str(), *since));
+                print!("{}", patch::ask(control, &sys::who(), take)?);
+            }
             Command::List { listen, long } => {
                 let socket = UdpSocket::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
                 let heard = pairing::listen(&socket, long, sys::on_interrupt())?;
@@ -287,7 +348,8 @@ mod tests {
 
     #[test]
     fn the_commands_of_the_proof_are_read() {
-        let Ok(Command::Box { listen, process, announce: None }) = parse("box --listen 192.0.2.2:5104")
+        let Ok(Command::Box { listen, process, announce: None, control: None }) =
+            parse("box --listen 192.0.2.2:5104")
         else {
             panic!()
         };
@@ -323,6 +385,25 @@ mod tests {
     }
 
     #[test]
+    fn patching_is_asked_for() {
+        assert!(matches!(
+            parse("box --listen 192.0.2.2:5104 --control 192.0.2.2:5105"),
+            Ok(Command::Box { control: Some(_), .. })
+        ));
+        assert!(matches!(
+            parse("send --to 192.0.2.2:5104 --noise --name drums --patched"),
+            Ok(Command::Send { plan: Plan { patched: true, .. }, .. })
+        ));
+        assert!(matches!(parse("patch --control 192.0.2.2:5105"), Ok(Command::Patch { take: None, .. })));
+        let Ok(Command::Patch { take: Some((name, since)), .. }) =
+            parse("patch --control 192.0.2.2:5105 --take drums --since 4821")
+        else {
+            panic!()
+        };
+        assert_eq!((name.as_str(), since), ("drums", 4821));
+    }
+
+    #[test]
     fn what_is_not_wanted_is_refused() {
         for bad in [
             "box",
@@ -341,6 +422,12 @@ mod tests {
             "send --to 192.0.2.2:5104 --noise --name drums --announce 239.255.255.255:9875",
             "list",
             "list --listen 239.255.255.255:9875",
+            "box --listen 192.0.2.2:5104 --control 0.0.0.0:5105",
+            "box --listen 192.0.2.2:5104 --control 239.1.2.3:5105",
+            "patch",
+            "patch --control 192.0.2.2:5105 --take drums",
+            "patch --control 192.0.2.2:5105 --since 4",
+            "patch --control 192.0.2.2:5105 --take drums --since new",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

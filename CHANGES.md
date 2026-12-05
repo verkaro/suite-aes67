@@ -5,6 +5,10 @@ what a tool has to do about it. Read it before moving a pin.
 
 ## 2026-12-05
 
+- `a67-wire`: added `Lane::new_sender`, for a receiver that expects its stream's SSRC to change.
+  Nothing that was there behaves differently: nothing to move.
+- `a67-return` (not for pinning): `box --control`, `send --patched` and `patch`. `echo::serve`
+  takes the control port's listener.
 - `a67-send`: added `Session`, a stream's SAP announcement and deletion made. Nothing to move.
 - `a67-return` (not for pinning): `box --name --announce`, `send --name --announce` and `list`.
   `echo::serve` takes what to announce.

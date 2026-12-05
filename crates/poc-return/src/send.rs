@@ -12,7 +12,7 @@ use a67_send::Packer;
 
 use crate::audio::{PACKET, PAYLOAD, PAYLOAD_TYPE, Process};
 use crate::pairing::{self, EVERY};
-use crate::run::{Counts, Figures, Given, LONGEST_LEAD, Run, WINDOW, returns};
+use crate::run::{Counts, Figures, Given, LONGEST_LEAD, Run, Take, WINDOW, returns};
 use crate::source::Source;
 use crate::sys;
 
@@ -61,6 +61,9 @@ pub struct Plan {
     pub name: Option<String>,
     /// Where else the source is announced.
     pub announce: Option<SocketAddrV4>,
+    /// B is patched: it may take and drop this source, and returns under a new SSRC at each
+    /// change, which doesn't then mean it started again.
+    pub patched: bool,
 }
 
 impl Plan {
@@ -75,6 +78,7 @@ impl Plan {
             window: WINDOW,
             name: None,
             announce: None,
+            patched: false,
         }
     }
 }
@@ -96,6 +100,8 @@ pub enum Ended {
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub counts: Counts,
+    /// Of a patched run: each sender's stretch of returns.
+    pub takes: Vec<Take>,
     pub figures: Figures,
     /// How long it ran.
     pub ran: Duration,
@@ -278,12 +284,12 @@ pub fn send(plan: &Plan, source: Source, stop: &AtomicBool, hear: &mut Hear) -> 
     socket.connect(plan.to).map_err(said)?;
     socket.set_read_timeout(Some(Duration::from_millis(50))).map_err(said)?;
     sys::room(&socket);
+    let mut run = Run::new(returns(plan.to), plan.first, plan.expect, plan.window);
+    if plan.patched {
+        run = run.patched();
+    }
     let shared = Shared {
-        state: Mutex::new(State {
-            run: Run::new(returns(plan.to), plan.first, plan.expect, plan.window),
-            given: Vec::new(),
-            restarted: None,
-        }),
+        state: Mutex::new(State { run, given: Vec::new(), restarted: None }),
         came: Condvar::new(),
         over: AtomicBool::new(false),
     };
@@ -342,9 +348,11 @@ pub fn send(plan: &Plan, source: Source, stop: &AtomicBool, hear: &mut Hear) -> 
             (None, None) => Ended::Complete,
         };
         let (counts, figures) = (state.run.counts().clone(), state.run.figures());
+        let takes = state.run.takes().to_vec();
         drop(state);
         Ok(Outcome {
             counts,
+            takes,
             figures,
             ran: began.elapsed(),
             behind: sending.behind,

@@ -4,7 +4,7 @@
 
 pub mod relay;
 
-use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -28,6 +28,8 @@ pub fn v4(socket: &UdpSocket) -> SocketAddrV4 {
 
 pub struct Box_ {
     pub at: SocketAddrV4,
+    /// Its control port, if it is patched.
+    pub control: Option<SocketAddrV4>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -42,13 +44,32 @@ impl Box_ {
     }
 
     pub fn announcing(socket: UdpSocket, process: Process, announce: Option<Announcing>) -> Box_ {
+        Box_::serving(socket, process, announce, None)
+    }
+
+    /// An inverting box with a control port.
+    pub fn patched(announce: Option<Announcing>) -> Box_ {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap();
+        Box_::serving(local(), Process::Invert, announce, Some(port))
+    }
+
+    fn serving(
+        socket: UdpSocket,
+        process: Process,
+        announce: Option<Announcing>,
+        port: Option<TcpListener>,
+    ) -> Box_ {
         let at = v4(&socket);
+        let control = port.as_ref().map(|p| match p.local_addr().unwrap() {
+            SocketAddr::V4(a) => a,
+            SocketAddr::V6(a) => panic!("{a}"),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = thread::spawn(move || {
-            echo::serve(&socket, process, announce.as_ref(), &stopped, &mut |_| {}).unwrap()
+            echo::serve(&socket, process, announce.as_ref(), port.as_ref(), &stopped, &mut |_| {}).unwrap()
         });
-        Box_ { at, stop, thread: Some(thread) }
+        Box_ { at, control, stop, thread: Some(thread) }
     }
 
     /// Stops it, and waits until its socket is let go.

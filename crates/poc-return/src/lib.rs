@@ -6,12 +6,14 @@
 //! - [`audio`] and [`source`]: the one format, B's process, and what A plays.
 //! - [`monitor`]: what is heard of a run, written to a pipe.
 //! - [`pairing`]: whose return is whose, announced and listed.
+//! - [`patch`]: which source the box takes, over its control port.
 //! - [`stats`] and [`report`]: the round trips, and what a run saw.
 
 pub mod audio;
 pub mod echo;
 pub mod monitor;
 pub mod pairing;
+pub mod patch;
 pub mod report;
 pub mod run;
 pub mod send;

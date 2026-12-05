@@ -30,6 +30,27 @@ pub struct End {
     pub late: u64,
 }
 
+/// One sender's stretch of returns, in a patched run: B has a new SSRC at each change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Take {
+    pub ssrc: u32,
+    /// The first and the last packet it returned.
+    pub from: u64,
+    pub to: u64,
+    /// How many it returned.
+    pub back: u64,
+}
+
+impl Take {
+    /// Packets between its first and its last that it didn't return.
+    pub fn missing(&self) -> u64 {
+        (self.to - self.from + 1).saturating_sub(self.back)
+    }
+}
+
+/// The most takes remembered: far more than anyone patches in a run.
+const TAKES: usize = 10_000;
+
 /// What is measured of a run, besides its counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Figures {
@@ -118,6 +139,12 @@ pub struct Run {
     recent: Vec<u32>,
     window: u64,
     least_spare: Option<i64>,
+    /// Whether B is patched: a new SSRC is then a new take, not B started again.
+    patched: bool,
+    takes: Vec<Take>,
+    /// The sender last taken into the lane, in a patched run. A straggler can make it an
+    /// earlier one for a moment.
+    sender: Option<u32>,
 }
 
 impl Run {
@@ -142,6 +169,30 @@ impl Run {
             recent: vec![AWAY; window as usize + RING],
             window,
             least_spare: None,
+            patched: false,
+            takes: Vec::new(),
+            sender: None,
+        }
+    }
+
+    /// Expects B to be patched.
+    pub fn patched(mut self) -> Run {
+        self.patched = true;
+        self
+    }
+
+    /// The stretches of returns, one a sender, in a patched run.
+    pub fn takes(&self) -> &[Take] {
+        &self.takes
+    }
+
+    /// Notes packet `index` returned by the sender `ssrc`.
+    fn take(&mut self, ssrc: u32, index: u64) {
+        if let Some(t) = self.takes.iter_mut().rev().find(|t| t.ssrc == ssrc) {
+            (t.from, t.to) = (t.from.min(index), t.to.max(index));
+            t.back += 1;
+        } else if self.takes.len() < TAKES {
+            self.takes.push(Take { ssrc, from: index, to: index, back: 1 });
         }
     }
 
@@ -260,16 +311,22 @@ impl Run {
             return Ok(());
         }
         let slot = &self.ring[index as usize % RING];
+        let (dry, first) = (slot.dry, slot.back.is_none());
         let audio = &packet[h.payload..];
-        let mut want = slot.dry;
+        let mut want = dry;
         self.expect.apply(&mut want);
-        let first = slot.back.is_none();
         if first && audio.len() == PAYLOAD {
+            if self.patched && self.sender.replace(h.ssrc).is_some_and(|s| s != h.ssrc) {
+                self.lane.new_sender();
+            }
             self.lane.accept(packet, &mut self.clock)?;
+            if self.patched {
+                self.take(h.ssrc, index);
+            }
         }
         if audio != want {
             self.counts.wrong += 1;
-            self.counts.unprocessed += u64::from(audio == slot.dry);
+            self.counts.unprocessed += u64::from(audio == dry);
             let differs = audio
                 .chunks(CHANNELS * 3)
                 .zip(want.chunks(CHANNELS * 3))
@@ -458,5 +515,36 @@ mod tests {
             run.give(t);
         }
         assert_eq!((run.figures().ends, run.figures().whole, run.figures().least_spare), (None, None, None));
+    }
+
+    #[test]
+    fn a_patched_run_takes_a_new_sender_for_a_new_take_and_keeps_what_waited() {
+        let (mut run, t) = (run(u32::MAX - 100).patched(), Instant::now());
+        let (mut one, mut two) = (Packer::new(PAYLOAD_TYPE, 9, 0), Packer::new(PAYLOAD_TYPE, 10, 0));
+        for k in 0..8 {
+            run.sent(&dry(k), t);
+        }
+        // Not taken; then taken, packet 2 lost; then a change before 1 and 3 were due.
+        run.arrived(&back(&run, 1, &mut one), t).unwrap();
+        run.arrived(&back(&run, 3, &mut one), t).unwrap();
+        run.arrived(&back(&run, 6, &mut two), t).unwrap();
+        // A straggler of the first, and the second goes on.
+        run.arrived(&back(&run, 4, &mut one), t).unwrap();
+        run.arrived(&back(&run, 7, &mut two), t).unwrap();
+        let came: Vec<bool> = (0..8)
+            .map(|k| {
+                let g = run.give(t).unwrap();
+                let mut want = dry(k);
+                Process::Invert.apply(&mut want);
+                assert_eq!(g.back, if g.came { samples(&want) } else { [0; SAMPLES] }, "packet {k}");
+                g.came
+            })
+            .collect();
+        assert_eq!(came, [false, true, false, true, true, false, true, true]);
+        assert_eq!(
+            run.takes(),
+            [Take { ssrc: 9, from: 1, to: 4, back: 3 }, Take { ssrc: 10, from: 6, to: 7, back: 2 }]
+        );
+        assert_eq!((run.takes()[0].missing(), run.counts().lost(), run.counts().wrong), (1, 3, 0));
     }
 }

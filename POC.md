@@ -82,7 +82,8 @@ Written to a new file, numbered on, never over another, and printed:
 - **the least lead that would have had nothing late**
 - a verdict in plain words
 
-B's restarting ends the run, said as such (`Lane` refuses a new SSRC).
+B's restarting ends the run, said as such (`Lane` refuses a new SSRC), unless the run is told
+B is patched (step 7).
 
 ## Rules that bite here
 
@@ -172,6 +173,8 @@ began from. The family's code for it, `as-serve`, is in `suite-audio-libs`, and 
 depending on a suite is open (`PLAN.md`). Use it, or a few lines of the proof's own? Claude
 would write its own for the proof.
 
+**Answered (Warren, 2026-12-05):** "as your recommendation is make it so". The proof's own.
+
 ## Step 7: patching
 
 Two sources running from A. B is told which one to take, over a control port given on the
@@ -180,6 +183,37 @@ nothing changed, with who changed it, when, and what is taken now. The return is
 each change, and its announcement says whose it is. Passes when, on loopback: the switch happens,
 the source not taken gets nothing back, and a stale change is refused. The port is for a trusted
 network only, and bound to the address given.
+
+## Pause 2: Warren's patching run
+
+The new binary goes to B as before. The commands, as built (2026-12-05). On B:
+
+```sh
+a67-return box --listen 192.0.2.2:5104 --control 192.0.2.2:5105 --name box --announce 192.0.2.1:5106
+```
+
+On A, two sources, each in its own terminal:
+
+```sh
+a67-return send --to 192.0.2.2:5104 --noise --seed 1 --for 5m --name one --patched --announce 192.0.2.1:5106
+a67-return send --to 192.0.2.2:5104 --noise --seed 2 --for 5m --name two --patched --announce 192.0.2.1:5106
+```
+
+On A, a third: look, take one, see whose return is announced, then ask for the other naming the
+version from before that change, which is refused.
+
+```sh
+a67-return patch --control 192.0.2.2:5105                           # shows the version, say 4821
+a67-return patch --control 192.0.2.2:5105 --take one --since 4821
+a67-return list --listen 192.0.2.1:5106
+a67-return patch --control 192.0.2.2:5105 --take two --since 4821   # stale
+a67-return patch --control 192.0.2.2:5105 --take two --since 4822
+```
+
+A firewall would need UDP 5104 and TCP 5105 open on B, and UDP 5106 on A for the list.
+
+**What to look for:** in each report, the takes at the times asked for, nothing wrong and
+nothing missing within them, and no run ended by a switch.
 
 ## When it's done
 
@@ -266,3 +300,49 @@ A's own sends fell at most 0.25 ms behind.
 The least lead with nothing late was 44.93 ms, so 100 ms left 55 ms to spare. It says nothing
 yet of an hour, of a wired network, or of anything by ear. The wired run is for another day.
 
+## Patching: step 7
+
+How it was decided, Claude's choices, to be changed if Warren likes:
+
+- Without `--control` the box returns every source, as before. With it, it takes nothing until
+  told, and one source at a time; there is no taking nothing again short of starting the box
+  again.
+- The port is TCP, one question to a connection: `who USER@HOST`, which only claims, then `look`
+  or `take NAME since VERSION`. Without a `who` a client may only look. Whoever can reach the
+  port may change: there is no list of who may. Of the servers' contract it takes the revision
+  rule and `who`, and no more (no first message, no presence).
+- A source is taken by name, and held by the address and port its audio comes from. A `send`
+  started again has a new port, so it has to be taken again; the box says that what it takes
+  "isn't heard now". Two sources of one name are refused.
+- The version starts at a new four-figure number each time the box does, so that one from before
+  a restart is stale.
+- `send --patched` is how A expects it: a new SSRC is then a new take, placed by A's own clock,
+  and the run goes on. Without it, a source taken a second time ends its run, as B starting
+  again would. `a67-wire` gained `Lane::new_sender` for this.
+- A packet with no return outside the takes was not taken, or was lost at the edge of one: A
+  can't tell which. The report says how many, and holds only what is missing within a take to
+  be lost.
+
+
+**Patching, on loopback** (2026-12-05): the tests have two sources and a box with a control
+port. Nothing comes back until one is taken; one, then the other, then the first again are
+taken with both runs going; the source not taken gets nothing; each take has its own SSRC; a
+change from an old version is refused with who made the last one, when, and what is taken now,
+and nothing changes; the return announced is that of the source taken.
+
+**Patching, across the two namespaces** (2026-12-05), release build, noise, a lead of 100 ms,
+two sources of 16 s: `one` taken at about 2 s, `two` at about 5 s (after a stale take of it was
+refused), `one` again at about 8 s. `list` showed a return under the source taken and none
+under the other. `one` had 10897 of its 16000 packets back in two takes, `two` 3042 in one; all
+exact, none late, none missing within a take; the box skipped over none.
+
+**Twenty changes with returns out of order** (2026-12-05), the same with `netem` delaying what B
+sent by 8 ms, give or take 6, two sources of 25 s changed over each second: ten takes each,
+neither run ended by a switch, all exact, none late or missing within a take. Round trips from
+2.0 to 14.6 ms; 6627 and 8023 returns came back after a later one had. This was before the
+last small change to the box, which now opens both ports before it says it is listening.
+
+**Found by a test, and put right before that run:** a return from before a switch, arriving
+after the first one from after it, would have ended the run at the next packet.
+
+**Not tried:** patching between two real machines, or by ear.

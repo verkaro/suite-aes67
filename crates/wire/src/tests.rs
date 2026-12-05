@@ -309,6 +309,24 @@ mod placing {
     }
 
     #[test]
+    fn a_new_sender_is_taken_when_expected_and_what_waited_is_kept() {
+        let mut clock = Clock::begun_at(0);
+        let (mut lane, origin) = (pair(), clock.origin().unwrap());
+        lane.begin(origin);
+        lane.accept(&pkt(0, 7, 2, 48), &mut clock).unwrap();
+        lane.new_sender();
+        // Its places go on, even an hour later.
+        let hour = 48_000 * 3600;
+        lane.accept(&pkt(hour, 8, 2, 48), &mut clock).unwrap();
+        let (shape, samples) = take(&lane.drain_to(origin + 96));
+        assert_eq!(shape, vec![(48, 0), (0, 48)]);
+        assert_eq!(samples[0], as_f32(value(0, 0)));
+        assert_eq!(lane.reach(), u64::from(hour) + 48);
+        // Only the one: the next new sender, unannounced, ends it again.
+        assert!(lane.accept(&pkt(hour + 48, 9, 2, 48), &mut clock).is_err());
+    }
+
+    #[test]
     fn what_is_still_missing_at_the_end_is_silence() {
         let (mut lane, mut clock) = (pair(), Clock::default());
         lane.accept(&pkt(0, 7, 2, 48), &mut clock).unwrap();

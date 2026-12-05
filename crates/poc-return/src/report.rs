@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::audio::{FRAMES, PACKET, Process};
 use crate::monitor::Monitor;
+use crate::run::Take;
 use crate::send::{Ended, Outcome, Pace, Plan, ahead};
 use crate::stats::Spread;
 
@@ -58,6 +59,39 @@ pub fn least_lead(plan: &Plan, o: &Outcome) -> Option<i64> {
     o.figures.least_spare.map(|spare| (lead - spare).max(0))
 }
 
+/// Packets missing between the first and the last return of some sender: lost, since the box was
+/// taking the source then.
+fn missing_in_takes(o: &Outcome) -> u64 {
+    o.takes.iter().map(Take::missing).sum()
+}
+
+/// A patched run's verdict. What had no return outside the takes was not taken, or lost at an
+/// edge of one: A can't tell which.
+fn patched_verdict(o: &Outcome, lead: &str, needed: &str) -> String {
+    let c = &o.counts;
+    let outside = c.lost().saturating_sub(missing_in_takes(o));
+    let takes = match o.takes.len() {
+        1 => "1 take".into(),
+        n => format!("{n} takes"),
+    };
+    let mut v = match (missing_in_takes(o), c.late) {
+        (0, 0) => format!(
+            "PASS: in {takes}, every return was exact, in its place and in time. This run needed a lead \
+             of {needed} ms at least."
+        ),
+        (0, late) => format!(
+            "LATE: in {takes}, every return was exact, but {late} came after their time at a lead of \
+             {lead} ms. This run needed {needed} ms at least."
+        ),
+        (missing, late) => format!(
+            "NOT A PASS: {missing} packets were missing within {takes}; {late} came after their time. \
+             What did come back was exact."
+        ),
+    };
+    let _ = write!(v, " {outside} had no return outside the takes: not taken then, or lost at an edge.");
+    v
+}
+
 /// The run in plain words.
 pub fn verdict(about: &About, o: &Outcome) -> String {
     let c = &o.counts;
@@ -67,18 +101,26 @@ pub fn verdict(about: &About, o: &Outcome) -> String {
         return "NOT MEASURED: the output set no pace, so the run was ended. Pipe it into a player.".into();
     }
     if let Ended::Restarted(why) = &o.ended {
-        let _ = write!(v, "The run ended early: {why}. Until then: ");
+        let patched = match about.plan.patched {
+            true => "",
+            false => " (a box with a control port does this at a change: send with --patched)",
+        };
+        let _ = write!(v, "The run ended early: {why}{patched}. Until then: ");
     }
     let needed = least_lead(about.plan, o).map(ms_up).unwrap_or_default();
     let lead = ms(about.plan.lead);
     if c.given == 0 {
         v.push_str("nothing to judge: no packet's time had come.");
+    } else if c.returned == 0 && about.plan.patched {
+        v.push_str("NOTHING CAME BACK: the box never took this source, or isn't there.");
     } else if c.returned == 0 {
         let _ = write!(
             v,
             "FAIL: nothing came back. Is `a67-return box` running at {}, and its port open?",
             about.plan.to
         );
+    } else if about.plan.patched && c.wrong == 0 {
+        v.push_str(&patched_verdict(o, &lead, &needed));
     } else if c.wrong > 0 {
         let _ = write!(
             v,
@@ -162,7 +204,24 @@ pub fn render(about: &About, o: &Outcome) -> String {
     if c.given < c.sent {
         let _ = writeln!(t, "packets whose time came: {} (the rest are not judged)", c.given);
     }
-    let _ = writeln!(t, "packets lost:       {}", c.lost());
+    if plan.patched {
+        let _ = writeln!(t, "packets with no return: {} (not taken then, or lost)", c.lost());
+        let _ = writeln!(t, "takes: {}, each a new sender of the box's", o.takes.len());
+        let at = |packet: u64| (PACKET.as_secs_f64() * packet as f64 * 10.0).round() / 10.0;
+        for (n, take) in o.takes.iter().enumerate() {
+            let _ = writeln!(
+                t,
+                "  {}: from {} s to {} s of the source, {} packets back, {} missing within",
+                n + 1,
+                at(take.from),
+                at(take.to + 1),
+                take.back,
+                take.missing()
+            );
+        }
+    } else {
+        let _ = writeln!(t, "packets lost:       {}", c.lost());
+    }
     let _ = writeln!(t, "packets late:       {} (at this lead)", c.late);
     let _ = writeln!(t, "packets reordered:  {} (came back after a later one had)", c.reordered);
     let _ = writeln!(t, "packets duplicated: {}", c.duplicated);
@@ -202,7 +261,7 @@ pub fn render(about: &About, o: &Outcome) -> String {
     }
     match least_lead(plan, o) {
         Some(needed) => {
-            let lost = if c.lost() > 0 { " (of those that came back)" } else { "" };
+            let lost = if c.lost() > 0 && !plan.patched { " (of those that came back)" } else { "" };
             let _ = writeln!(t, "least lead with nothing late: {} ms{lost}", ms_up(needed));
         }
         None => {
