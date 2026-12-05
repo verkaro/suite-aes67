@@ -172,4 +172,4 @@ network only, and bound to the address given.
 
 ## What was seen
 
-**2026-12-04, the sprint.** Steps 1 and 2 built and passing.
+**2026-12-04, the sprint.** Steps 1 to 3 built and passing.

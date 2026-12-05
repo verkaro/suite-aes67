@@ -1,4 +1,8 @@
-//! A box of a test's own, on `127.0.0.1`, and a run against it.
+//! A box of a test's own, on `127.0.0.1`, a run against it, and a relay between.
+
+#![allow(dead_code)] // each file of tests uses its part
+
+pub mod relay;
 
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;

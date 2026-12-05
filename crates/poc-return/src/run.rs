@@ -230,3 +230,93 @@ pub fn returns(from: std::net::SocketAddrV4) -> Stream {
         origin: *from.ip(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::PAYLOAD_TYPE;
+    use a67_send::Packer;
+
+    fn dry(k: u64) -> Payload {
+        std::array::from_fn(|i| (k as usize * 7 + i) as u8)
+    }
+
+    fn run(first: u32) -> Run {
+        Run::new(returns("192.0.2.2:5104".parse().unwrap()), first, Process::Invert)
+    }
+
+    /// B's return of packet `k`.
+    fn back(run: &Run, k: u64, b: &mut Packer) -> Vec<u8> {
+        let mut audio = dry(k);
+        Process::Invert.apply(&mut audio);
+        let mut p = Vec::new();
+        b.packet_l24(run.timestamp(k), &audio, &mut p);
+        p
+    }
+
+    #[test]
+    fn a_return_is_late_only_once_its_time_has_passed() {
+        let (mut run, mut b, t) = (run(u32::MAX - 10), Packer::new(PAYLOAD_TYPE, 9, 0), Instant::now());
+        for k in 0..3 {
+            run.sent(&dry(k), t);
+        }
+        run.arrived(&back(&run, 0, &mut b), t).unwrap();
+        assert!(run.next_is_back());
+        assert!(run.give(t).unwrap().came);
+        let g = run.give(t).unwrap();
+        assert_eq!((g.came, g.back), (false, [0; SAMPLES]));
+        assert_eq!((run.counts().lost(), run.counts().late), (1, 0));
+        run.arrived(&back(&run, 1, &mut b), t).unwrap();
+        run.arrived(&back(&run, 1, &mut b), t).unwrap();
+        let c = run.counts();
+        assert_eq!((c.lost(), c.late, c.duplicated, c.reordered, c.wrong), (0, 1, 1, 0, 0));
+        // Packet 2's time hasn't come: nothing is yet lost of it.
+        assert_eq!((c.sent, c.given), (3, 2));
+        assert!(run.give(t).is_some());
+        assert!(run.give(t).is_none());
+    }
+
+    #[test]
+    fn what_is_no_return_of_this_run_is_set_aside() {
+        let (mut run, mut b, t) = (run(0), Packer::new(PAYLOAD_TYPE, 9, 0), Instant::now());
+        run.arrived(&back(&run, 0, &mut b), t).unwrap(); // nothing sent yet
+        run.sent(&dry(0), t);
+        run.arrived(&back(&run, 1, &mut b), t).unwrap(); // not yet sent
+        let mut between = back(&run, 0, &mut b);
+        between[7] = 5; // a timestamp within a packet
+        run.arrived(&between, t).unwrap();
+        run.arrived(b"not RTP", t).unwrap();
+        assert_eq!((run.counts().stray, run.counts().returned), (4, 0));
+        // Short: wrong, and its place stays empty.
+        let mut short = back(&run, 0, &mut b);
+        short.truncate(short.len() - 6);
+        run.arrived(&short, t).unwrap();
+        assert_eq!((run.counts().wrong, run.counts().returned), (1, 0));
+    }
+
+    #[test]
+    fn a_new_sender_ends_it() {
+        let (mut run, t) = (run(0), Instant::now());
+        run.sent(&dry(0), t);
+        run.sent(&dry(1), t);
+        run.arrived(&back(&run, 0, &mut Packer::new(PAYLOAD_TYPE, 9, 0)), t).unwrap();
+        let again = back(&run, 1, &mut Packer::new(PAYLOAD_TYPE, 10, 0));
+        assert!(run.arrived(&again, t).unwrap_err().contains("started again"));
+    }
+
+    #[test]
+    fn a_long_run_keeps_finding_places_and_calls_the_very_old_stale() {
+        let (mut run, mut b, t) = (run(5), Packer::new(PAYLOAD_TYPE, 9, 0), Instant::now());
+        let packets = RING as u64 * 2 + 10;
+        for k in 0..packets {
+            run.sent(&dry(k), t);
+            if k != 3 {
+                run.arrived(&back(&run, k, &mut b), t).unwrap();
+            }
+            assert_eq!(run.give(t).unwrap().came, k != 3);
+        }
+        run.arrived(&back(&run, 3, &mut b), t).unwrap();
+        let c = run.counts();
+        assert_eq!((c.returned, c.stale, c.late, c.lost(), c.wrong), (packets - 1, 1, 0, 1, 0));
+    }
+}
