@@ -42,6 +42,8 @@ use a67_wire::{SAP, listen_sap};
 let heard = listen_sap(SAP, local, Duration::from_secs(10), &["mix"])?;
 ```
 
+What else vkro could contribute is in `PLAN.md`.
+
 ## Using it
 
 By GitHub address, pinned to a commit:

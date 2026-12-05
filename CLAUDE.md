@@ -6,7 +6,8 @@ Guidance for Claude Code (claude.ai/code) in this repository.
 
 The Dexter family's shared software for audio over the studio network (Warren, 2026-12-04:
 "shared software focused on the protocol in and around the studio"). `README.md` describes each
-crate. `CHANGES.md` lists what changed, for tools moving their pins. `VENDORED.md` records where
+crate. `PLAN.md` says what could come next, and is where a session resumes, with
+`CHANGES.md`. `CHANGES.md` lists what changed, for tools moving their pins. `VENDORED.md` records where
 code came from. **This repository is public.**
 
 The family's rules hold here as in its other suites: shared code only, never copied into or out
