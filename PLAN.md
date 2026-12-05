@@ -15,6 +15,7 @@
 | **an hour between two machines** (Pause 1) | **to do** |
 | **the same, wired** (Pause 1) | **to do**, on a day when the wired path can be set up |
 | **listening,** `split` and `null` into a real sound card (Pause 1) | **to do**, if Warren chooses |
+| **two wired machines locked to one PTP clock** | **to do**, before anything new is built |
 
 ### Next: Warren's runs
 
@@ -31,6 +32,38 @@
    suggestion: the minute's slowest return took 45 ms, and a player took about 38 ms of the
    lead in the private trial).
 
+### The PTP test, before anything new is built
+
+AES67 requires a PTP clock (IEEE 1588-2008), and nothing here has one: the proof was built
+round the one case that needs none, a box with no converter. **The question:** do two of these
+machines lock to one PTP clock, and how closely, with `linuxptp` run as it comes? We run it and
+write none of it; it is GPL.
+
+**Needs:** two machines whose network ports timestamp in hardware, a wired path between them
+with no Wi-Fi anywhere on it (the wired run's path, so the two can go on one day), and Warren,
+since it takes root. Install while both can still reach a package server.
+
+On each, `IFACE` being the port on that path, which needs an IPv4 address:
+
+```sh
+sudo apt install linuxptp ethtool
+ethtool -T IFACE                 # hardware-transmit and hardware-receive, and a clock's number
+sudo ptp4l -i IFACE -m | tee ~/ptp-$(date +%Y%m%d-%H%M%S).log
+```
+
+One takes the grandmaster's role and says so; the other prints its `master offset` in
+nanoseconds, with `s2` once it holds. As given, `ptp4l` uses the port's hardware timestamps and
+adjusts the port's clock, not the system's. Leave out `-S`: with software timestamps it is the
+system's clock it moves. A firewall would need UDP 319 and 320. Anything else on that network
+that speaks this version of PTP joins the same election.
+
+**A pass, Claude's proposal:** after settling, the offset stays well under one sample at 48 kHz
+(20.8 us) for an hour. What these ports and this path will do isn't known.
+
+**If it passes,** next in the code: audio timestamps taken from PTP time, each description
+naming its clock (`ts-refclk`, `mediaclk`), and receivers checking it. A sound card following
+that clock is a later question.
+
 ### Then, in a session
 
 - Read the reports and write what was seen into `POC.md`, dated, as seen, saying whether Wi-Fi
@@ -40,7 +73,18 @@
 
 ### Not tried
 
-Patching between two machines, an hour, a wired network, a sound card, anything by ear.
+Patching between two machines, an hour, a wired network, PTP, a sound card, anything by ear.
+
+### Talked through since, nothing decided or briefed
+
+- **A box that convolves many tracks:** playback waits a moment and then runs in sync, and the
+  sending machine is spared the work. Wanted first: how much it can do alone with the same wait
+  allowed, and what plays the multitrack, which has to be told the delay.
+- **More than that box** (Warren, 2026-12-05: MIDI rendered to audio over the network, a patch
+  bay to analogue processing, mixing, network speakers; it "requires a baseline of conformity,
+  not work arounds"). Most of these have a converter at the far end, so PTP belongs in the
+  baseline. A short document of what every box honours, each line marked standard, ours or
+  unknown and checked against the standards themselves, was offered and is not written.
 
 ### Open, none of it holding the runs up
 
